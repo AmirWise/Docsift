@@ -1,0 +1,26 @@
+# python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# environments
+.venv/
+venv/
+env/
+
+# editors / os
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# local index & logs (the app keeps these in the user data dir, but just in case)
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.log
