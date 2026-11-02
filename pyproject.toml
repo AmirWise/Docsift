@@ -4,12 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "docsift"
-version = "0.3.1"
-description = "Offline full-text search for the documents on your disk"
+version = "0.4.0"
+description = "Fast, modern, offline full-text document search with Persian and Arabic support"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
-keywords = ["search", "full-text", "sqlite", "fts5", "desktop", "offline"]
+keywords = ["search", "full-text", "sqlite", "fts5", "desktop", "offline", "persian", "arabic", "multilingual"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Environment :: X11 Applications :: Qt",

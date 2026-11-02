@@ -43,6 +43,17 @@ def _sort_options() -> list[tuple[str, str, SortOrder]]:
     ]
 
 
+_CHIP_KEYS = {
+    "Text": "file_type_text",
+    "Markdown": "file_type_markdown",
+    "PDF": "file_type_pdf",
+    "Word & Docs": "file_type_word",
+    "Sheets & Data": "file_type_sheets",
+    "Slides": "file_type_slides",
+    "Code & Config": "file_type_code",
+}
+
+
 class FilterBar(QWidget):
     changed = Signal()
 
@@ -53,9 +64,11 @@ class FilterBar(QWidget):
         layout.setSpacing(8)
 
         self._chips: list[tuple[QToolButton, tuple[str, ...]]] = []
+        self._chip_types: list[tuple[QToolButton, object]] = []
         for file_type in FILE_TYPES:
             chip = QToolButton(self)
-            chip.setText(file_type.label)
+            key = _CHIP_KEYS.get(file_type.label)
+            chip.setText(tr(key) if key else file_type.label)
             chip.setCheckable(True)
             chip.setProperty("chip", True)
             chip.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -63,6 +76,7 @@ class FilterBar(QWidget):
             chip.toggled.connect(self._emit)
             layout.addWidget(chip)
             self._chips.append((chip, file_type.extensions))
+            self._chip_types.append((chip, file_type))
 
         layout.addSpacing(6)
 
@@ -118,6 +132,10 @@ class FilterBar(QWidget):
             combo.currentIndexChanged.connect(self._emit)
 
     def retranslate_ui(self) -> None:
+        for chip, file_type in self._chip_types:
+            key = _CHIP_KEYS.get(file_type.label)
+            chip.setText(tr(key) if key else file_type.label)
+
         self.folder_label.setText(tr("folder"))
         self.modified_label.setText(tr("modified"))
         self.size_label.setText(tr("size"))

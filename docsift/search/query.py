@@ -1,23 +1,27 @@
 """Turn what the user typed into an FTS5 MATCH expression.
 
-Supported syntax (kept deliberately small):
-
+Supported syntax:
     word            prefix match  ->  "word"*
     "some phrase"   exact phrase  ->  "some phrase"
     -word           exclude       ->  ... NOT "word"
     a OR b          either
-
-Every term is quoted so FTS5 never sees raw punctuation or keywords, and
-tokens are split the same way unicode61 does it (letters/digits only), so a
-bare `e-mail` becomes the phrase "e mail" and behaves as people expect.
+    name:foo        search only filename
+    title:bar       search only title
+    body:baz        search only document body
+    ext:pdf,docx    filter by file extension (extracted as filter)
+    folder:name     filter by folder (extracted as filter)
 """
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass
 
+from .normalizer import normalize_text, to_flexible_regex
+
 _TOKEN = re.compile(r'"([^"]*)"|(\S+)')
 _WORD = re.compile(r"[^\W_]+", re.UNICODE)
+_DIRECTIVE = re.compile(r"\b(ext|extension|type|folder|path):(\S+)", re.IGNORECASE)
+_FIELD = re.compile(r"^(name|title|body):(.*)$", re.IGNORECASE)
 
 
 @dataclass(slots=True)
@@ -26,6 +30,7 @@ class Term:
     phrase: bool = False
     negated: bool = False
     is_or: bool = False
+    column: str | None = None
 
     @property
     def single_word(self) -> bool:
@@ -33,7 +38,35 @@ class Term:
 
 
 def _normalise(raw: str) -> str:
-    return " ".join(_WORD.findall(raw.lower()))
+    norm = normalize_text(raw.lower())
+    return " ".join(_WORD.findall(norm))
+
+
+def extract_directives(query: str) -> tuple[str, set[str] | None, str | None]:
+    """Extract directives like `ext:pdf` or `folder:work` from query string.
+
+    Returns: (cleaned_query, extensions_set, folder_root)
+    """
+    exts: set[str] = set()
+    folder: str | None = None
+    cleaned_parts: list[str] = []
+    last_end = 0
+
+    for m in _DIRECTIVE.finditer(query):
+        cleaned_parts.append(query[last_end:m.start()])
+        key, val = m.group(1).lower(), m.group(2)
+        if key in ("ext", "extension", "type"):
+            for e in val.split(","):
+                e = e.strip().lower()
+                if e:
+                    exts.add(e if e.startswith(".") else "." + e)
+        elif key in ("folder", "path"):
+            folder = val.strip()
+        last_end = m.end()
+
+    cleaned_parts.append(query[last_end:])
+    cleaned_query = " ".join("".join(cleaned_parts).split())
+    return cleaned_query, exts or None, folder
 
 
 def parse_query(raw: str) -> list[Term]:
@@ -54,10 +87,17 @@ def parse_query(raw: str) -> list[Term]:
         negated = bare.startswith("-") and len(bare) > 1
         if negated:
             bare = bare[1:]
+
+        column: str | None = None
+        field_match = _FIELD.match(bare)
+        if field_match:
+            column = field_match.group(1).lower()
+            bare = field_match.group(2)
+
         bare = bare.strip('"')  # unbalanced quote while typing
         text = _normalise(bare)
         if text:
-            terms.append(Term(text, negated=negated))
+            terms.append(Term(text, negated=negated, column=column))
 
     while terms and terms[-1].is_or:
         terms.pop()
@@ -73,14 +113,15 @@ def _quote(text: str) -> str:
 
 
 def _positive_expr(term: Term, expansions: dict[str, list[str]] | None) -> str:
+    col = f"{term.column}:" if term.column else ""
     if term.phrase:
-        return _quote(term.text)
-    base = _quote(term.text)
+        return f"{col}{_quote(term.text)}"
+    base = f"{col}{_quote(term.text)}"
     if len(term.text) >= 2:
         base += "*"
     alts = expansions.get(term.text) if expansions else None
     if alts:
-        return "(" + " OR ".join([base] + [_quote(a) for a in alts]) + ")"
+        return "(" + " OR ".join([base] + [f"{col}{_quote(a)}" for a in alts]) + ")"
     return base
 
 
@@ -94,7 +135,8 @@ def build_match(terms: list[Term], expansions: dict[str, list[str]] | None = Non
             pending_or = True
             continue
         if term.negated:
-            negative.append(_quote(term.text))
+            col = f"{term.column}:" if term.column else ""
+            negative.append(f"{col}{_quote(term.text)}")
             continue
         if positive:
             positive.append("OR" if pending_or else "AND")
@@ -115,12 +157,11 @@ def highlight_patterns(terms: list[Term], expansions: dict[str, list[str]] | Non
     for term in terms:
         if term.negated or term.is_or:
             continue
-        words = term.text.split()
-        if term.phrase:
-            patterns.append(r"\b" + r"\W+".join(re.escape(w) for w in words) + r"\b")
-        else:
-            body = r"\W+".join(re.escape(w) for w in words)
-            patterns.append(r"\b" + body + (r"\w*" if len(term.text) >= 2 else r"\b"))
+        pattern = to_flexible_regex(term.text, is_phrase=term.phrase)
+        if pattern:
+            patterns.append(pattern)
         for alt in (expansions or {}).get(term.text, []):
-            patterns.append(r"\b" + re.escape(alt) + r"\b")
+            alt_pattern = to_flexible_regex(alt, is_phrase=False)
+            if alt_pattern:
+                patterns.append(alt_pattern)
     return patterns

@@ -35,29 +35,64 @@ class Palette:
 
 DARK = Palette(
     name="dark",
-    bg="#101216", surface="#171a20", surface_alt="#1e222a", border="#2a2f39", hover="#232833",
-    text="#e7e9ee", text_muted="#8a92a3",
-    accent="#5b8def", accent_hover="#6f9bf2", accent_soft="#1f2c47", accent_strong="#9cbcff",
-    accent_text="#ffffff", highlight_bg="#5a4a12", highlight_fg="#ffe08a",
-    danger="#e5645c", scroll="#3a4150",
+    bg="#0f1117", surface="#161922", surface_alt="#1e2230", border="#2a3142", hover="#242a3a",
+    text="#f1f5f9", text_muted="#94a3b8",
+    accent="#3b82f6", accent_hover="#60a5fa", accent_soft="#1e293b", accent_strong="#93c5fd",
+    accent_text="#ffffff", highlight_bg="#713f12", highlight_fg="#fef08a",
+    danger="#ef4444", scroll="#334155",
 )
 
 LIGHT = Palette(
     name="light",
-    bg="#f3f4f7", surface="#ffffff", surface_alt="#f0f2f6", border="#dfe2e8", hover="#e9ecf2",
-    text="#1c1f26", text_muted="#6b7280",
-    accent="#2f6be6", accent_hover="#255cd0", accent_soft="#e3ebfd", accent_strong="#1d4fb8",
-    accent_text="#ffffff", highlight_bg="#fff0a8", highlight_fg="#4a3a00",
-    danger="#d64540", scroll="#c5c9d3",
+    bg="#f8fafc", surface="#ffffff", surface_alt="#f1f5f9", border="#e2e8f0", hover="#e2e8f0",
+    text="#0f172a", text_muted="#64748b",
+    accent="#2563eb", accent_hover="#1d4ed8", accent_soft="#eff6ff", accent_strong="#1e40af",
+    accent_text="#ffffff", highlight_bg="#fef08a", highlight_fg="#713f12",
+    danger="#dc2626", scroll="#cbd5e1",
 )
 
 _TYPE_COLOURS = {
-    ".pdf": "#d95f5a",
-    ".docx": "#4a86e8",
-    ".md": "#9b6cf0",
-    ".markdown": "#9b6cf0",
-    ".txt": "#4fa88a",
-    ".text": "#4fa88a",
+    # Documents
+    ".pdf": "#ef4444",
+    ".docx": "#3b82f6",
+    ".odt": "#0284c7",
+    ".epub": "#a855f7",
+    # Text & Notes
+    ".txt": "#06b6d4",
+    ".text": "#06b6d4",
+    ".rtf": "#06b6d4",
+    ".log": "#64748b",
+    ".md": "#8b5cf6",
+    ".markdown": "#8b5cf6",
+    # Sheets & Data
+    ".xlsx": "#10b981",
+    ".csv": "#10b981",
+    ".tsv": "#10b981",
+    # Presentations
+    ".pptx": "#f97316",
+    # Code & Scripts
+    ".py": "#eab308",
+    ".js": "#f59e0b",
+    ".jsx": "#f59e0b",
+    ".ts": "#3b82f6",
+    ".tsx": "#3b82f6",
+    ".html": "#ea580c",
+    ".htm": "#ea580c",
+    ".css": "#06b6d4",
+    ".sql": "#ec4899",
+    ".sh": "#22c55e",
+    ".bat": "#22c55e",
+    ".ps1": "#22c55e",
+    # Config & Markup
+    ".json": "#14b8a6",
+    ".yaml": "#14b8a6",
+    ".yml": "#14b8a6",
+    ".toml": "#14b8a6",
+    ".xml": "#f43f5e",
+    ".ini": "#64748b",
+    ".cfg": "#64748b",
+    ".env": "#64748b",
+    ".tex": "#8b5cf6",
 }
 
 

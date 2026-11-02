@@ -5,7 +5,7 @@ import re
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor, QKeySequence, QShortcut, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
-    QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QStackedWidget, QTextEdit, QVBoxLayout, QWidget,
+    QApplication, QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QStackedWidget, QTextEdit, QVBoxLayout, QWidget,
 )
 
 from ...i18n import tr
@@ -80,14 +80,20 @@ class PreviewPane(QFrame):
         self.open_button.setProperty("primary", True)
         self.open_button.setToolTip(tr("open_tooltip"))
         self.reveal_button = QPushButton(tr("show_in_folder"), content)
+        self.copy_path_button = QPushButton(tr("copy_path"), content)
+        self.copy_path_button.setToolTip(tr("copy_path_tooltip"))
+        self.copy_text_button = QPushButton(tr("copy_text"), content)
+        self.copy_text_button.setToolTip(tr("copy_text_tooltip"))
         self.similar_button = QPushButton(tr("find_similar"), content)
         self.similar_button.setToolTip(tr("find_similar_tooltip"))
-        for b in (self.open_button, self.reveal_button, self.similar_button):
+        for b in (self.open_button, self.reveal_button, self.copy_path_button, self.copy_text_button, self.similar_button):
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             buttons.addWidget(b)
         buttons.addStretch(1)
         self.open_button.clicked.connect(lambda: self._emit(self.open_requested))
         self.reveal_button.clicked.connect(lambda: self._emit(self.reveal_requested))
+        self.copy_path_button.clicked.connect(self._copy_path)
+        self.copy_text_button.clicked.connect(self._copy_text)
         self.similar_button.clicked.connect(lambda: self._emit(self.similar_requested))
 
         self.body = QTextEdit(content)
@@ -134,12 +140,29 @@ class PreviewPane(QFrame):
 
         QShortcut(QKeySequence("F3"), self, activated=lambda: self.step_match(1))
         QShortcut(QKeySequence("Shift+F3"), self, activated=lambda: self.step_match(-1))
+        QShortcut(QKeySequence("Ctrl+="), self, activated=lambda: self.body.zoomIn(1))
+        QShortcut(QKeySequence("Ctrl++"), self, activated=lambda: self.body.zoomIn(1))
+        QShortcut(QKeySequence("Ctrl+-"), self, activated=lambda: self.body.zoomOut(1))
+
+    def _copy_path(self) -> None:
+        if self._doc is not None:
+            QApplication.clipboard().setText(self._doc.path)
+
+    def _copy_text(self) -> None:
+        cursor = self.body.textCursor()
+        text = cursor.selectedText() if cursor.hasSelection() else self.body.toPlainText()
+        if text:
+            QApplication.clipboard().setText(text)
 
     def retranslate_ui(self) -> None:
         self.hint.setText(tr("select_to_preview"))
         self.open_button.setText(tr("open"))
         self.open_button.setToolTip(tr("open_tooltip"))
         self.reveal_button.setText(tr("show_in_folder"))
+        self.copy_path_button.setText(tr("copy_path"))
+        self.copy_path_button.setToolTip(tr("copy_path_tooltip"))
+        self.copy_text_button.setText(tr("copy_text"))
+        self.copy_text_button.setToolTip(tr("copy_text_tooltip"))
         self.similar_button.setText(tr("find_similar"))
         self.similar_button.setToolTip(tr("find_similar_tooltip"))
         self.prev_button.setToolTip(tr("match_prev_tooltip"))

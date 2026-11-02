@@ -1,13 +1,20 @@
-"""Results list: a QListView with a delegate that paints each hit as a card."""
+"""Results list: a QListView with a delegate that paints each hit as a modern card."""
 from __future__ import annotations
 
 import html
 from pathlib import Path
 
-from PySide6.QtCore import QAbstractListModel, QModelIndex, QRectF, QSize, Qt
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen, QTextDocument, QTextOption
-from PySide6.QtWidgets import QAbstractItemView, QListView, QStyle, QStyledItemDelegate, QStyleOptionViewItem
+from PySide6.QtCore import QAbstractListModel, QModelIndex, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import (
+    QAction, QColor, QContextMenuEvent, QFont, QFontMetrics, QKeyEvent, QPainter,
+    QPainterPath, QPen, QTextDocument, QTextOption,
+)
+from PySide6.QtWidgets import (
+    QAbstractItemView, QApplication, QListView, QMenu, QStyle, QStyledItemDelegate, QStyleOptionViewItem,
+)
 
+from ... import shell
+from ...i18n import tr
 from ...models import SearchResult
 from ...utils import human_size, relative_time, shorten_home
 from .. import theme
@@ -51,7 +58,7 @@ def snippet_to_html(snippet: str, pal: theme.Palette) -> str:
     text = html.escape(" ".join(snippet.split()))
     open_tag = (
         f'<span style="background-color:{pal.highlight_bg}; color:{pal.highlight_fg}; '
-        f'font-weight:600;">'
+        f'font-weight:600; border-radius:3px; padding:1px 3px;">'
     )
     text = text.replace("\x01", open_tag).replace("\x02", "</span>")
     return f'<span style="color:{pal.text};">{text}</span>'
@@ -59,7 +66,7 @@ def snippet_to_html(snippet: str, pal: theme.Palette) -> str:
 
 class ResultDelegate(QStyledItemDelegate):
     MARGIN_X = 6
-    MARGIN_Y = 3
+    MARGIN_Y = 4
     PAD = 12
 
     def __init__(self, parent=None) -> None:
@@ -69,7 +76,7 @@ class ResultDelegate(QStyledItemDelegate):
 
     def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:
         fm = QFontMetrics(option.font)
-        height = fm.height() * 4 + self.PAD * 2 + 8 + self.MARGIN_Y * 2
+        height = fm.height() * 4 + self.PAD * 2 + 10 + self.MARGIN_Y * 2
         return QSize(max(option.rect.width(), 200), height)
 
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex) -> None:
@@ -87,13 +94,15 @@ class ResultDelegate(QStyledItemDelegate):
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
 
         rect = QRectF(option.rect).adjusted(self.MARGIN_X, self.MARGIN_Y, -self.MARGIN_X, -self.MARGIN_Y)
-        if selected or hovered:
-            path = QPainterPath()
-            path.addRoundedRect(rect, 10, 10)
-            painter.fillPath(path, QColor(pal.accent_soft if selected else pal.hover))
-            if selected:
-                painter.setPen(QPen(QColor(pal.accent), 1))
-                painter.drawPath(path)
+        path = QPainterPath()
+        path.addRoundedRect(rect, 10, 10)
+
+        # Card background & border
+        bg_color = pal.accent_soft if selected else (pal.hover if hovered else pal.surface)
+        painter.fillPath(path, QColor(bg_color))
+        border_pen = QPen(QColor(pal.accent if selected else pal.border), 1)
+        painter.setPen(border_pen)
+        painter.drawPath(path)
 
         base_font = QFont(option.font)
         fm = QFontMetrics(base_font)
@@ -103,15 +112,15 @@ class ResultDelegate(QStyledItemDelegate):
         right = rect.right() - self.PAD
         is_rtl = bool(option.direction == Qt.LayoutDirection.RightToLeft)
 
-        # type badge
+        # 1. Type badge (Pill)
         badge_font = QFont(base_font)
-        badge_font.setPointSizeF(max(base_font.pointSizeF() - 2, 7))
+        badge_font.setPointSizeF(max(base_font.pointSizeF() - 2, 7.5))
         badge_font.setBold(True)
         bfm = QFontMetrics(badge_font)
         label = item.doc.type_label
-        badge_w = bfm.horizontalAdvance(label) + 14
+        badge_w = bfm.horizontalAdvance(label) + 16
         badge_x = right - badge_w if is_rtl else x
-        badge = QRectF(badge_x, y + 1, badge_w, line - 2)
+        badge = QRectF(badge_x, y + 1, badge_w, line - 1)
         badge_path = QPainterPath()
         badge_path.addRoundedRect(badge, 6, 6)
         painter.fillPath(badge_path, QColor(theme.type_color(item.doc.ext)))
@@ -119,8 +128,11 @@ class ResultDelegate(QStyledItemDelegate):
         painter.setPen(QColor("#ffffff"))
         painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, label)
 
-        # metadata
-        meta = f"{relative_time(item.doc.mtime)}  ·  {human_size(item.doc.size)}"
+        # 2. Metadata (date, size, and hits count if > 1)
+        meta_parts = [relative_time(item.doc.mtime), human_size(item.doc.size)]
+        if item.hits > 1:
+            meta_parts.append(tr("hits_count", count=item.hits))
+        meta = "  ·  ".join(meta_parts)
         painter.setFont(base_font)
         meta_w = fm.horizontalAdvance(meta)
         painter.setPen(QColor(pal.text_muted))
@@ -135,7 +147,7 @@ class ResultDelegate(QStyledItemDelegate):
                 Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, meta,
             )
 
-        # file name
+        # 3. File name
         name_font = QFont(base_font)
         name_font.setBold(True)
         nfm = QFontMetrics(name_font)
@@ -156,8 +168,8 @@ class ResultDelegate(QStyledItemDelegate):
             nfm.elidedText(item.doc.name, Qt.TextElideMode.ElideMiddle, int(name_w)),
         )
 
-        # folder
-        y += line + 2
+        # 4. Folder path
+        y += line + 3
         folder = shorten_home(Path(item.doc.path).parent)
         painter.setFont(base_font)
         painter.setPen(QColor(pal.text_muted))
@@ -168,7 +180,7 @@ class ResultDelegate(QStyledItemDelegate):
             fm.elidedText(folder, Qt.TextElideMode.ElideMiddle, int(right - x)),
         )
 
-        # snippet (two lines, clipped)
+        # 5. Highlighted snippet (two lines, clipped)
         y += line + 6
         width = right - x
         self._doc.setDefaultFont(base_font)
@@ -179,7 +191,7 @@ class ResultDelegate(QStyledItemDelegate):
             self._doc.setDefaultTextOption(QTextOption(Qt.AlignmentFlag.AlignLeft))
         self._doc.setHtml(snippet_to_html(item.snippet, pal))
         painter.translate(x, y)
-        painter.setClipRect(QRectF(0, 0, width, line * 2 + 4))
+        painter.setClipRect(QRectF(0, 0, width, line * 2 + 6))
         painter.setPen(QColor(pal.text))
         self._doc.drawContents(painter)
 
@@ -187,6 +199,8 @@ class ResultDelegate(QStyledItemDelegate):
 
 
 class ResultsList(QListView):
+    similar_requested = Signal(object)
+
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.model_ = ResultsModel(self)
@@ -216,3 +230,66 @@ class ResultsList(QListView):
         if not self.currentIndex().isValid():
             self.select_first()
         self.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        # Ctrl+C copies the full path of the selected document
+        if (
+            event.key() == Qt.Key.Key_C
+            and event.modifiers() == Qt.KeyboardModifier.ControlModifier
+        ):
+            res = self.current_result()
+            if res is not None:
+                QApplication.clipboard().setText(res.doc.path)
+                return
+        # Enter / Return opens the document
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            if event.modifiers() == Qt.KeyboardModifier.ShiftModifier:
+                res = self.current_result()
+                if res is not None:
+                    shell.reveal_file(res.doc.path)
+                    return
+            self.activated.emit(self.currentIndex())
+            return
+        super().keyPressEvent(event)
+
+    def contextMenuEvent(self, event: QContextMenuEvent) -> None:
+        item = self.current_result()
+        if item is None:
+            return
+
+        menu = QMenu(self)
+
+        open_act = QAction(tr("open"), menu)
+        open_act.setShortcut("Enter")
+        open_act.triggered.connect(lambda: shell.open_file(item.doc.path))
+        menu.addAction(open_act)
+
+        reveal_act = QAction(tr("show_in_folder"), menu)
+        reveal_act.setShortcut("Shift+Enter")
+        reveal_act.triggered.connect(lambda: shell.reveal_file(item.doc.path))
+        menu.addAction(reveal_act)
+
+        menu.addSeparator()
+
+        copy_path_act = QAction(tr("copy_path"), menu)
+        copy_path_act.setShortcut("Ctrl+C")
+        copy_path_act.triggered.connect(lambda: QApplication.clipboard().setText(item.doc.path))
+        menu.addAction(copy_path_act)
+
+        copy_name_act = QAction(tr("copy_name"), menu)
+        copy_name_act.triggered.connect(lambda: QApplication.clipboard().setText(item.doc.name))
+        menu.addAction(copy_name_act)
+
+        clean_snip = item.snippet.replace("\x01", "").replace("\x02", "")
+        if clean_snip:
+            copy_snip_act = QAction(tr("copy_snippet"), menu)
+            copy_snip_act.triggered.connect(lambda: QApplication.clipboard().setText(clean_snip))
+            menu.addAction(copy_snip_act)
+
+        menu.addSeparator()
+
+        similar_act = QAction(tr("find_similar"), menu)
+        similar_act.triggered.connect(lambda: self.similar_requested.emit(item.doc))
+        menu.addAction(similar_act)
+
+        menu.exec(event.globalPos())

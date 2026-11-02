@@ -9,10 +9,11 @@ import re
 from collections import Counter
 
 from ..storage import Database
+from .normalizer import PERSIAN_STOPWORDS, normalize_text
 
 _WORD = re.compile(r"[^\W_]{3,}", re.UNICODE)
 
-STOPWORDS = frozenset("""
+_ENGLISH_STOPWORDS = frozenset("""
 a about above after again against all also am an and any are aren't as at be because been before being
 below between both but by can can't cannot could couldn't did didn't do does doesn't doing don't down during
 each few for from further had hadn't has hasn't have haven't having he he'd he'll he's her here here's hers
@@ -25,10 +26,13 @@ whom why why's with won't would wouldn't you you'd you'll you're you've your you
 will just like get got one two also may might must shall still even much many new use used using make made
 """.split())
 
+STOPWORDS = _ENGLISH_STOPWORDS | PERSIAN_STOPWORDS
+
 
 def key_terms(text: str, db: Database, count: int = 12, candidates: int = 80) -> list[str]:
+    normalized = normalize_text(text)
     freq = Counter(
-        w for w in _WORD.findall(text.lower())
+        w for w in _WORD.findall(normalized.lower())
         if w not in STOPWORDS and len(w) <= 30 and not w.isdigit()
     )
     if not freq:

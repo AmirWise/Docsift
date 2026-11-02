@@ -18,10 +18,11 @@ from pathlib import Path
 from typing import Iterable, Iterator
 
 from ..models import Document, FileEntry, IndexStats, ParsedDocument, SearchFilters, SortOrder
+from ..normalizer import normalize_text
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS documents (
@@ -41,8 +42,13 @@ CREATE INDEX IF NOT EXISTS documents_root_idx  ON documents(root);
 CREATE INDEX IF NOT EXISTS documents_ext_idx   ON documents(ext);
 CREATE INDEX IF NOT EXISTS documents_mtime_idx ON documents(mtime);
 
+CREATE TABLE IF NOT EXISTS doc_bodies (
+    id          INTEGER PRIMARY KEY,
+    body        TEXT    NOT NULL DEFAULT ''
+);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS doc_fts USING fts5(
-    title, body,
+    title, name, body,
     tokenize = 'unicode61 remove_diacritics 2'
 );
 CREATE VIRTUAL TABLE IF NOT EXISTS doc_terms USING fts5vocab('doc_fts', 'row');
@@ -67,13 +73,11 @@ _ORDER_BY = {
 # Column list used everywhere we read a document row back.
 _DOC_COLS = "d.id, d.path, d.root, d.name, d.ext, d.size, d.mtime, d.indexed_at, d.title, d.word_count, d.error"
 
-# Counts how many times the current MATCH expression hits a row (title + body).
-# highlight() wraps every hit in a char(1) marker, so counting the markers
-# counts the hits. Summed up in Python, never with GROUP BY, which FTS5
-# auxiliary functions don't support.
+# Counts how many times the current MATCH expression hits a row (title + name + body).
 _HITS_EXPR = (
     "(length(highlight(doc_fts, 0, char(1), '')) - length(replace(highlight(doc_fts, 0, char(1), ''), char(1), ''))) + "
-    "(length(highlight(doc_fts, 1, char(1), '')) - length(replace(highlight(doc_fts, 1, char(1), ''), char(1), '')))"
+    "(length(highlight(doc_fts, 1, char(1), '')) - length(replace(highlight(doc_fts, 1, char(1), ''), char(1), ''))) + "
+    "(length(highlight(doc_fts, 2, char(1), '')) - length(replace(highlight(doc_fts, 2, char(1), ''), char(1), '')))"
 )
 
 
@@ -127,7 +131,7 @@ class Database:
             # A search index is cheap to rebuild; migrations aren't worth it.
             log.info("Schema changed (%s -> %s), dropping old index", current, SCHEMA_VERSION)
             self.conn.executescript(
-                "DROP TABLE IF EXISTS doc_terms; DROP TABLE IF EXISTS doc_fts; DROP TABLE IF EXISTS documents;"
+                "DROP TABLE IF EXISTS doc_bodies; DROP TABLE IF EXISTS doc_terms; DROP TABLE IF EXISTS doc_fts; DROP TABLE IF EXISTS documents;"
             )
             self.meta_set("last_indexed", "")
         try:
@@ -139,8 +143,8 @@ class Database:
                     "Install a Python build with a recent SQLite (3.35+ with FTS5)."
                 ) from exc
             raise
-        # Title hits count more than body hits.
-        self.conn.execute("INSERT INTO doc_fts(doc_fts, rank) VALUES ('rank', 'bm25(4.0, 1.0)')")
+        # Title and Name hits count more than body hits in relevance ranking.
+        self.conn.execute("INSERT INTO doc_fts(doc_fts, rank) VALUES ('rank', 'bm25(5.0, 10.0, 1.0)')")
         self.meta_set("schema_version", str(SCHEMA_VERSION))
 
     @contextmanager
@@ -198,10 +202,18 @@ class Database:
         ).fetchone()
         doc_id = int(row["id"])
         self.conn.execute("DELETE FROM doc_fts WHERE rowid = ?", (doc_id,))
+        self.conn.execute("DELETE FROM doc_bodies WHERE id = ?", (doc_id,))
         if parsed is not None:
             self.conn.execute(
-                "INSERT INTO doc_fts (rowid, title, body) VALUES (?, ?, ?)",
-                (doc_id, title, parsed.text),
+                "INSERT INTO doc_bodies (id, body) VALUES (?, ?)",
+                (doc_id, parsed.text),
+            )
+            title_norm = normalize_text(title)
+            name_norm = normalize_text(entry.path.name)
+            body_norm = normalize_text(parsed.text)
+            self.conn.execute(
+                "INSERT INTO doc_fts (rowid, title, name, body) VALUES (?, ?, ?, ?)",
+                (doc_id, title_norm, name_norm, body_norm),
             )
         return doc_id
 
@@ -209,6 +221,7 @@ class Database:
         ids = list(ids)
         for chunk in _chunks(ids):
             marks = ",".join("?" * len(chunk))
+            self.conn.execute(f"DELETE FROM doc_bodies WHERE id IN ({marks})", chunk)
             self.conn.execute(f"DELETE FROM doc_fts WHERE rowid IN ({marks})", chunk)
             self.conn.execute(f"DELETE FROM documents WHERE id IN ({marks})", chunk)
         return len(ids)
@@ -220,6 +233,7 @@ class Database:
 
     def clear(self) -> None:
         with self.transaction():
+            self.conn.execute("DELETE FROM doc_bodies")
             self.conn.execute("DELETE FROM doc_fts")
             self.conn.execute("DELETE FROM documents")
 
@@ -243,6 +257,9 @@ class Database:
         return _to_document(row) if row else None
 
     def get_body(self, doc_id: int) -> str:
+        row = self.conn.execute("SELECT body FROM doc_bodies WHERE id = ?", (doc_id,)).fetchone()
+        if row and row["body"]:
+            return row["body"]
         row = self.conn.execute("SELECT body FROM doc_fts WHERE rowid = ?", (doc_id,)).fetchone()
         return row["body"] if row else ""
 
@@ -321,8 +338,8 @@ class Database:
         if f.sort == SortOrder.RELEVANCE:
             order = "d.mtime DESC"
         sql = f"""
-            SELECT {_DOC_COLS}, 0.0 AS score, substr(doc_fts.body, 1, 240) AS snip
-            FROM documents d JOIN doc_fts ON doc_fts.rowid = d.id
+            SELECT {_DOC_COLS}, 0.0 AS score, substr(coalesce(b.body, ''), 1, 240) AS snip
+            FROM documents d LEFT JOIN doc_bodies b ON b.id = d.id
             WHERE {clause}
             ORDER BY {order}
             LIMIT ?
@@ -344,6 +361,18 @@ class Database:
             LIMIT ?
             """,
             (prefix, prefix + "\uffff", min_len, max_len, limit),
+        )
+        return [(r["term"], r["doc"]) for r in rows]
+
+    def terms_by_length(self, min_len: int, max_len: int, limit: int = 2000) -> list[tuple[str, int]]:
+        rows = self.conn.execute(
+            """
+            SELECT term, doc FROM doc_terms
+            WHERE length(term) BETWEEN ? AND ?
+            ORDER BY doc DESC
+            LIMIT ?
+            """,
+            (min_len, max_len, limit),
         )
         return [(r["term"], r["doc"]) for r in rows]
 

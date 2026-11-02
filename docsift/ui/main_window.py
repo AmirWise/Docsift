@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import base64
+import csv
+import json
 import logging
+from pathlib import Path
 
 from PySide6.QtCore import QByteArray, QMetaObject, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QCloseEvent, QIcon, QKeySequence, QShortcut
+from PySide6.QtGui import QCloseEvent, QDragEnterEvent, QDropEvent, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QApplication, QFrame, QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPushButton, QSplitter,
-    QStackedWidget, QToolButton, QVBoxLayout, QWidget,
+    QApplication, QDialog, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QLabel, QMainWindow,
+    QMessageBox, QPushButton, QSplitter, QStackedWidget, QToolButton, QVBoxLayout, QWidget,
 )
 
 from .. import APP_NAME, paths, shell
@@ -15,6 +18,7 @@ from ..i18n import set_language, tr
 from ..models import Document, SearchResponse
 from ..settings import Settings
 from ..storage import Database
+from ..utils import format_date
 from . import theme
 from .widgets import EmptyState, FilterBar, PreviewPane, ResultsList, SearchBar, StatusWidget
 from .widgets.folders_dialog import SettingsDialog
@@ -51,6 +55,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(APP_NAME)
         self.setMinimumSize(980, 640)
         self.setWindowIcon(QIcon(str(paths.assets_dir() / "icon.ico")))
+        self.setAcceptDrops(True)
         self._build_ui()
         self._start_backend()
         self._bind_shortcuts()
@@ -94,11 +99,16 @@ class MainWindow(QMainWindow):
         self.settings_button = QPushButton(tr("settings_btn"), central)
         self.settings_button.setToolTip(tr("settings_tooltip"))
         self.settings_button.clicked.connect(lambda: self.open_settings_dialog(0))
+        self.shortcuts_button = QToolButton(central)
+        self.shortcuts_button.setText("?")
+        self.shortcuts_button.setProperty("icon", True)
+        self.shortcuts_button.setToolTip(tr("shortcuts_tooltip"))
+        self.shortcuts_button.clicked.connect(self.show_shortcuts_dialog)
         self.theme_button = QToolButton(central)
         self.theme_button.setProperty("icon", True)
         self.theme_button.setToolTip(tr("theme_toggle_tooltip"))
         self.theme_button.clicked.connect(self.toggle_theme)
-        for b in (self.folders_button, self.update_button, self.rebuild_button, self.settings_button, self.theme_button):
+        for b in (self.folders_button, self.update_button, self.rebuild_button, self.settings_button, self.shortcuts_button, self.theme_button):
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             header.addWidget(b)
         self._update_theme_button()
@@ -126,6 +136,12 @@ class MainWindow(QMainWindow):
         self.results_label.setProperty("role", "heading")
         self.results_note = QLabel(results_card)
         self.results_note.setProperty("role", "muted")
+        self.export_button = QPushButton(tr("export_btn"), results_card)
+        self.export_button.setProperty("flat", True)
+        self.export_button.setToolTip(tr("export_tooltip"))
+        self.export_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.export_button.clicked.connect(self.export_results)
+        self.export_button.setVisible(False)
         self.back_button = QPushButton(tr("back_to_search"), results_card)
         self.back_button.setProperty("flat", True)
         self.back_button.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -134,10 +150,12 @@ class MainWindow(QMainWindow):
         results_header.addWidget(self.results_label)
         results_header.addSpacing(8)
         results_header.addWidget(self.results_note, 1)
+        results_header.addWidget(self.export_button)
         results_header.addWidget(self.back_button)
 
         self.results = ResultsList(results_card)
         self.results.activated.connect(lambda _i: self.open_current())
+        self.results.similar_requested.connect(self.find_similar)
         self.results.selectionModel().currentChanged.connect(self._on_current_changed)
 
         self.empty = EmptyState(results_card)
@@ -203,6 +221,41 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+,"), self, activated=lambda: self.open_settings_dialog(0))
         QShortcut(QKeySequence("Ctrl+Shift+T"), self, activated=self.toggle_theme)
         QShortcut(QKeySequence("Ctrl+Return"), self, activated=self._open_first)
+        QShortcut(QKeySequence("F1"), self, activated=self.show_shortcuts_dialog)
+        QShortcut(QKeySequence("Ctrl+E"), self, activated=self.export_results)
+        QShortcut(QKeySequence("Escape"), self, activated=self._on_escape)
+
+    # -- drag and drop -------------------------------------------------------
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if event.mimeData().hasUrls():
+            for url in event.mimeData().urls():
+                if url.isLocalFile() and Path(url.toLocalFile()).is_dir():
+                    event.acceptProposedAction()
+                    return
+        super().dragEnterEvent(event)
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        added_any = False
+        if event.mimeData().hasUrls():
+            for url in event.mimeData().urls():
+                if url.isLocalFile():
+                    p = Path(url.toLocalFile())
+                    if p.is_dir() and self.settings.add_root(p):
+                        added_any = True
+            if added_any:
+                self.settings.save()
+                self._refresh_stats()
+                self.start_indexing("update")
+                event.acceptProposedAction()
+                return
+        super().dropEvent(event)
+
+    def _on_escape(self) -> None:
+        if self.search_bar.text():
+            self.search_bar.field.clear()
+        elif self._mode == "related":
+            self._leave_related_mode()
 
     # -- searching -----------------------------------------------------------
 
@@ -233,6 +286,7 @@ class MainWindow(QMainWindow):
             self._response = None
             self.results.set_results([])
             self.preview.clear()
+            self.export_button.setVisible(False)
             self._show_idle_state()
             return
         self.results_note.setText(tr("searching"))
@@ -243,6 +297,7 @@ class MainWindow(QMainWindow):
             return
         self._response = response
         self.results.set_results(response.results)
+        self.export_button.setVisible(bool(response.results))
 
         if response.error:
             self.results_label.setText(tr("results"))
@@ -339,6 +394,91 @@ class MainWindow(QMainWindow):
             self._remember(self.search_bar.text())
         if not shell.open_file(doc.path):
             QMessageBox.warning(self, tr("could_not_open_title"), tr("could_not_open_text", path=doc.path))
+
+    # -- export & shortcuts --------------------------------------------------
+
+    def export_results(self) -> None:
+        if not self._response or not self._response.results:
+            return
+        path_str, selected_filter = QFileDialog.getSaveFileName(
+            self, tr("export_dialog_title"), "docsift_results.csv",
+            "CSV (*.csv);;JSON (*.json)",
+        )
+        if not path_str:
+            return
+        out_path = Path(path_str)
+        try:
+            if out_path.suffix.lower() == ".json" or "JSON" in selected_filter:
+                data = [
+                    {
+                        "name": r.doc.name,
+                        "path": r.doc.path,
+                        "ext": r.doc.ext,
+                        "size": r.doc.size,
+                        "mtime": r.doc.mtime,
+                        "title": r.doc.title,
+                        "score": r.score,
+                        "hits": r.hits,
+                        "snippet": r.snippet.replace("\x01", "").replace("\x02", ""),
+                    }
+                    for r in self._response.results
+                ]
+                out_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+            else:
+                with out_path.open("w", newline="", encoding="utf-8-sig") as f:
+                    writer = csv.writer(f)
+                    writer.writerow(["Name", "Path", "Extension", "Size", "Modified", "Title", "Hits", "Snippet"])
+                    for r in self._response.results:
+                        snip = r.snippet.replace("\x01", "").replace("\x02", "")
+                        writer.writerow([
+                            r.doc.name, r.doc.path, r.doc.ext, r.doc.size,
+                            format_date(r.doc.mtime), r.doc.title, r.hits, snip,
+                        ])
+            QMessageBox.information(self, tr("export_success_title"), tr("export_success_text", count=len(self._response.results)))
+        except OSError as exc:
+            QMessageBox.warning(self, tr("error_prefix"), str(exc))
+
+    def show_shortcuts_dialog(self) -> None:
+        dlg = QDialog(self)
+        dlg.setWindowTitle(tr("shortcuts_dialog_title"))
+        dlg.resize(480, 420)
+        vbox = QVBoxLayout(dlg)
+        vbox.setContentsMargins(20, 20, 20, 20)
+        vbox.setSpacing(14)
+
+        heading = QLabel(tr("shortcuts_heading"), dlg)
+        heading.setProperty("role", "heading")
+        vbox.addWidget(heading)
+
+        shortcuts = [
+            ("Ctrl+K / Ctrl+F / Ctrl+L", tr("shortcut_search")),
+            ("Enter", tr("shortcut_open")),
+            ("Shift+Enter", tr("shortcut_reveal")),
+            ("Ctrl+C", tr("shortcut_copy_path")),
+            ("Ctrl+O", tr("shortcut_open")),
+            ("Ctrl+Shift+O", tr("shortcut_reveal")),
+            ("F3 / Shift+F3", tr("shortcut_matches")),
+            ("Ctrl++ / Ctrl+-", tr("shortcut_zoom")),
+            ("F5", tr("shortcut_update")),
+            ("Ctrl+E", tr("shortcut_export")),
+            ("Ctrl+Shift+T", tr("shortcut_theme")),
+            ("Ctrl+,", tr("shortcut_settings")),
+            ("Esc", tr("shortcut_clear")),
+        ]
+
+        table = QFormLayout()
+        table.setSpacing(10)
+        for key, desc in shortcuts:
+            k_lbl = QLabel(key, dlg)
+            k_lbl.setProperty("role", "pill")
+            table.addRow(k_lbl, QLabel(desc, dlg))
+        vbox.addLayout(table)
+
+        btn = QPushButton(tr("close"), dlg)
+        btn.clicked.connect(dlg.accept)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        vbox.addWidget(btn, 0, Qt.AlignmentFlag.AlignRight)
+        dlg.exec()
 
     # -- history -------------------------------------------------------------
 
@@ -469,7 +609,10 @@ class MainWindow(QMainWindow):
         self.rebuild_button.setToolTip(tr("rebuild_tooltip"))
         self.settings_button.setText(tr("settings_btn"))
         self.settings_button.setToolTip(tr("settings_tooltip"))
+        self.shortcuts_button.setToolTip(tr("shortcuts_tooltip"))
         self.theme_button.setToolTip(tr("theme_toggle_tooltip"))
+        self.export_button.setText(tr("export_btn"))
+        self.export_button.setToolTip(tr("export_tooltip"))
         self.back_button.setText(tr("back_to_search"))
         self.results_label.setText(tr("results") if self._mode != "related" else tr("similar_files"))
 

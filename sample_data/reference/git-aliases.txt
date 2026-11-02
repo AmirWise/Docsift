@@ -1,0 +1,20 @@
+git aliases I actually use
+
+[alias]
+    st = status -sb
+    co = checkout
+    br = branch -vv
+    lg = log --graph --pretty=format:'%C(yellow)%h%Creset %s %C(dim)%an, %ar%Creset%C(auto)%d'
+    last = log -1 HEAD --stat
+    undo = reset --soft HEAD~1
+    amend = commit --amend --no-edit
+    wip = !git add -A && git commit -m "wip"
+    unstage = restore --staged
+    fixup = "!f() { git commit --fixup=$1 && GIT_SEQUENCE_EDITOR=true git rebase -i --autosquash $1~1; }; f"
+    cleanup = "!git branch --merged | grep -vE '^\\*|main|master' | xargs -r git branch -d"
+
+Notes
+- `git undo` keeps the changes staged, so it's safe.
+- `git cleanup` only removes branches already merged into the current one.
+- For a receipt of what a rebase did, `git reflog` is the first place to look.
+- Exit code of `git diff --quiet` is 1 when there are changes; useful in scripts.

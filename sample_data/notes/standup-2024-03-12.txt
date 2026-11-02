@@ -1,0 +1,24 @@
+Standup notes - Tuesday 12 March 2024
+
+Attendees: Priya, Tom, Elena, me
+
+Yesterday
+- Priya finished the migration script for the invoices table. Dry run on staging took 4 minutes.
+- Tom is still chasing the flaky integration test in the payments module. Suspects a timezone issue
+  around midnight UTC.
+- Elena reviewed the PDF export PR. Two comments, nothing blocking.
+- I wrote up the incident report for last week's outage (see incident-2024-03-06.md in the ops folder).
+
+Today
+- Priya: run the invoices migration on staging for real, then hand over to QA.
+- Tom: add logging around the timezone conversion, rerun the test suite 20x overnight.
+- Elena: start on the receipt template redesign.
+- Me: on call. Also need to update the runbook for the search service.
+
+Blockers
+- Nobody can find the original spec for the receipt numbering scheme. Tom thinks it was a Word doc
+  from 2019. Action: search the shared drive before we reinvent it.
+
+Random
+- Coffee machine on 3rd floor is fixed.
+- Reminder that the office is closed on Friday 29 March.

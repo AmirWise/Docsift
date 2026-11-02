@@ -101,6 +101,10 @@ class SearchBar(QWidget):
             if key == Qt.Key.Key_Down and not (popup and popup.isVisible()):
                 self.move_down.emit()
                 return True
+            if key == Qt.Key.Key_Up and not self.field.text().strip():
+                if self._history and self.history_button.isEnabled():
+                    self.history_button.showMenu()
+                    return True
             if key == Qt.Key.Key_Escape:
                 if self.field.text():
                     self.field.clear()

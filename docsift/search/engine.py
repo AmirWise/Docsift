@@ -8,7 +8,7 @@ import time
 from ..models import Document, SearchFilters, SearchResponse, SearchResult, SortOrder
 from ..storage import Database
 from .fuzzy import close_terms
-from .query import build_match, has_positive_terms, highlight_patterns, parse_query
+from .query import build_match, extract_directives, has_positive_terms, highlight_patterns, parse_query
 from .similarity import key_terms
 
 log = logging.getLogger(__name__)
@@ -28,6 +28,20 @@ class SearchEngine:
 
     def search(self, raw: str, filters: SearchFilters) -> SearchResponse:
         started = time.perf_counter()
+        clean_raw, extra_exts, extra_folder = extract_directives(raw)
+        if extra_exts or extra_folder:
+            merged_exts = (filters.extensions or set()) | (extra_exts or set()) if (filters.extensions or extra_exts) else None
+            filters = SearchFilters(
+                extensions=merged_exts,
+                root=extra_folder or filters.root,
+                modified_after=filters.modified_after,
+                min_size=filters.min_size,
+                max_size=filters.max_size,
+                sort=filters.sort,
+                limit=filters.limit,
+            )
+            raw = clean_raw
+
         terms = parse_query(raw)
 
         if not has_positive_terms(terms):
