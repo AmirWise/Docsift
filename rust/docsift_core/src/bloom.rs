@@ -4,12 +4,12 @@ use std::path::{Path, PathBuf};
 
 use crate::text::fold_presentation_and_ligature;
 
-pub const BLOOM_BLOCK_BYTES: u64 = 512 * 1024;
+pub const BLOOM_BLOCK_BYTES: u64 = 128 * 1024;
 pub const BLOOM_BITS: usize = 65_536;
 pub const BLOOM_WORDS: usize = BLOOM_BITS / 64; // 1024 u64s = 8 KB per block
-pub const BLOOM_SEG_BLOCKS: usize = 4096; // 4096 * 512 KB = 2 GB per segment
+pub const BLOOM_SEG_BLOCKS: usize = 8192; // 8192 * 128 KB = 1 GB per segment (max 64 MB RAM)
 const BLOOM_MAGIC: &[u8; 4] = b"DBLM";
-const BLOOM_VERSION: u32 = 2; // v2: 5-gram token filter (eliminates 3-digit/syllable saturation on massive DBs)
+const BLOOM_VERSION: u32 = 3; // v3: 128 KB blocks + single-probe 5-gram filter (low fill ratio, 99%+ block skip)
 const BLOOM_HEADER_LEN: u64 = 40;
 
 pub type BlockBitset = Box<[u64; BLOOM_WORDS]>;
@@ -96,16 +96,14 @@ fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-#[inline]
-fn hash_5gram(c0: u32, c1: u32, c2: u32, c3: u32, c4: u32) -> (u16, u16) {
+#[inline(always)]
+fn hash_5gram(c0: u32, c1: u32, c2: u32, c3: u32, c4: u32) -> u16 {
     let seed = ((c0 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
         ^ ((c1 as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
         ^ ((c2 as u64).wrapping_mul(0x94D0_49BB_1331_11EB))
         ^ ((c3 as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93))
         ^ (c4 as u64);
-    let h1 = splitmix64(seed);
-    let h2 = splitmix64(h1 ^ 0x517C_C1B7_2722_0A95);
-    ((h1 as u16), (h2 as u16))
+    (splitmix64(seed) >> 16) as u16
 }
 
 #[inline]
@@ -209,9 +207,8 @@ pub fn hash_block_bytes(data: &[u8], delim: u8, is_win1256: bool) -> BlockBitset
             2 => { w2 = code; tlen = 3; }
             3 => { w3 = code; tlen = 4; }
             _ => {
-                let (h1, h2) = hash_5gram(w0, w1, w2, w3, code);
+                let h1 = hash_5gram(w0, w1, w2, w3, code);
                 set_bit(&mut bs, h1);
-                set_bit(&mut bs, h2);
                 w0 = w1;
                 w1 = w2;
                 w2 = w3;
@@ -323,9 +320,7 @@ pub fn extract_term_bloom_slots(norm_term: &str, delim: u8) -> Vec<u16> {
     let flush_token = |codes: &mut Vec<u32>, out: &mut Vec<u16>| {
         if codes.len() >= 5 {
             for win in codes.windows(5) {
-                let (h1, h2) = hash_5gram(win[0], win[1], win[2], win[3], win[4]);
-                out.push(h1);
-                out.push(h2);
+                out.push(hash_5gram(win[0], win[1], win[2], win[3], win[4]));
             }
         }
         codes.clear();

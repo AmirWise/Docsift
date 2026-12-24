@@ -90,14 +90,17 @@ class MainWindow(QMainWindow):
     def _build_ui(self) -> None:
         central = QWidget(self)
         root = QVBoxLayout(central)
-        root.setContentsMargins(16, 12, 16, 10)
-        root.setSpacing(10)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
 
-        # Header
-        header = QHBoxLayout()
+        # Unified flush header toolbar (no scattered islands)
+        top_bar = QFrame(central)
+        top_bar.setObjectName("topToolbar")
+        header = QHBoxLayout(top_bar)
+        header.setContentsMargins(16, 8, 16, 8)
         header.setSpacing(8)
 
-        self.sidebar_btn = QToolButton(central)
+        self.sidebar_btn = QToolButton(top_bar)
         self.sidebar_btn.setProperty("icon", True)
         self.sidebar_btn.setIconSize(QSize(16, 16))
         self.sidebar_btn.setCheckable(True)
@@ -106,30 +109,28 @@ class MainWindow(QMainWindow):
         self.sidebar_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.sidebar_btn.toggled.connect(self._toggle_sidebar)
 
-        self.brand_icon = QLabel(central)
+        self.brand_icon = QLabel(top_bar)
         self.brand_icon.setFixedSize(22, 22)
 
-        brand = QLabel(APP_NAME, central)
+        brand = QLabel(APP_NAME, top_bar)
         brand.setProperty("role", "brand")
-        self.tagline = QLabel(tr("app_tagline"), central)
+        self.tagline = QLabel(tr("app_tagline"), top_bar)
         self.tagline.setProperty("role", "muted")
+        self.tagline.setVisible(False)  # keep header uncluttered & readable
 
         header.addWidget(self.sidebar_btn)
-        header.addSpacing(2)
         header.addWidget(self.brand_icon)
         header.addWidget(brand)
-        header.addSpacing(4)
-        header.addWidget(self.tagline)
-        header.addSpacing(14)
+        header.addSpacing(12)
 
-        # Workspace mode switcher: sleek segmented pill (Documents | Big Data / DB)
+        # Workspace mode switcher inside flush segmented pill
         self._app_mode_group = QButtonGroup(central)
         self._app_mode_group.setExclusive(True)
-        mode_pill = QFrame(central)
-        mode_pill.setProperty("card", True)
+        mode_pill = QFrame(top_bar)
+        mode_pill.setObjectName("modePill")
         mp_lay = QHBoxLayout(mode_pill)
         mp_lay.setContentsMargins(3, 3, 3, 3)
-        mp_lay.setSpacing(2)
+        mp_lay.setSpacing(3)
 
         self.mode_docs_btn = QToolButton(mode_pill)
         self.mode_docs_btn.setText(tr("mode_documents"))
@@ -156,40 +157,40 @@ class MainWindow(QMainWindow):
         header.addWidget(mode_pill)
         header.addStretch(1)
 
-        self.folders_button = QPushButton(tr("folders_btn"), central)
+        self.folders_button = QPushButton(tr("folders_btn"), top_bar)
         self.folders_button.setIconSize(QSize(15, 15))
         self.folders_button.clicked.connect(self.open_folders_dialog)
 
-        self.update_button = QPushButton(tr("update_index_btn"), central)
+        self.update_button = QPushButton(tr("update_index_btn"), top_bar)
         self.update_button.setIconSize(QSize(15, 15))
         self.update_button.setToolTip(tr("update_index_tooltip"))
         self.update_button.clicked.connect(lambda: self.start_indexing("update"))
 
-        self.rebuild_button = QPushButton(tr("rebuild_btn"), central)
+        self.rebuild_button = QPushButton(tr("rebuild_btn"), top_bar)
         self.rebuild_button.setIconSize(QSize(15, 15))
         self.rebuild_button.setToolTip(tr("rebuild_tooltip"))
         self.rebuild_button.clicked.connect(self.confirm_rebuild)
 
-        self.settings_button = QPushButton(tr("settings_btn"), central)
-        self.settings_button.setIconSize(QSize(15, 15))
-        self.settings_button.setToolTip(tr("settings_tooltip"))
-        self.settings_button.clicked.connect(lambda: self.open_settings_dialog(0))
+        self.theme_button = QToolButton(top_bar)
+        self.theme_button.setProperty("icon", True)
+        self.theme_button.setIconSize(QSize(15, 15))
+        self.theme_button.setToolTip(tr("theme_toggle_tooltip"))
+        self.theme_button.clicked.connect(self.toggle_theme)
 
-        self.shortcuts_button = QToolButton(central)
+        self.shortcuts_button = QToolButton(top_bar)
         self.shortcuts_button.setProperty("icon", True)
         self.shortcuts_button.setIconSize(QSize(15, 15))
         self.shortcuts_button.setToolTip(tr("shortcuts_tooltip"))
         self.shortcuts_button.clicked.connect(self.show_shortcuts_dialog)
 
-        self.theme_button = QToolButton(central)
-        self.theme_button.setProperty("icon", True)
-        self.theme_button.setIconSize(QSize(15, 15))
-        self.theme_button.setToolTip(tr("theme_toggle_tooltip"))
-        self.theme_button.clicked.connect(self._show_theme_menu)
+        self.settings_button = QPushButton(tr("settings_btn"), top_bar)
+        self.settings_button.setIconSize(QSize(15, 15))
+        self.settings_button.setToolTip(tr("settings_tooltip"))
+        self.settings_button.clicked.connect(lambda: self.open_settings_dialog(0))
 
         for b in (
             self.folders_button, self.update_button, self.rebuild_button,
-            self.settings_button, self.shortcuts_button, self.theme_button,
+            self.theme_button, self.shortcuts_button, self.settings_button,
         ):
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             header.addWidget(b)
@@ -311,9 +312,14 @@ class MainWindow(QMainWindow):
         self.main_stack.addWidget(docs_page)
         self.main_stack.addWidget(self.bigdata_view)
 
-        root.addLayout(header)
-        root.addWidget(self.main_stack, 1)
-        root.addWidget(self.status)
+        root.addWidget(top_bar)
+        body_wrap = QWidget(central)
+        body_lay = QVBoxLayout(body_wrap)
+        body_lay.setContentsMargins(14, 10, 14, 8)
+        body_lay.setSpacing(8)
+        body_lay.addWidget(self.main_stack, 1)
+        body_lay.addWidget(self.status)
+        root.addWidget(body_wrap, 1)
         self.setCentralWidget(central)
 
         self._debounce = QTimer(self)
@@ -340,8 +346,11 @@ class MainWindow(QMainWindow):
         self.export_button.setIcon(icons.icon("export", pal.accent, 14))
         self.mode_docs_btn.setIcon(icons.icon("file", pal.accent, 14))
         self.mode_bigdata_btn.setIcon(icons.icon("database", pal.accent, 14))
-        is_dark_family = self.settings.theme in ("dark", "nord")
-        self.theme_button.setIcon(icons.icon("sun" if is_dark_family else "moon", pal.text, 15))
+        is_dark = QColor(pal.bg).lightness() < 128
+        self.theme_button.setIcon(icons.icon("sun" if is_dark else "moon", pal.text, 15))
+        docs_active = (self.main_stack.currentIndex() == 0)
+        self.mode_docs_btn.setIcon(icons.icon("file", pal.accent_text if docs_active else pal.text_muted, 14))
+        self.mode_bigdata_btn.setIcon(icons.icon("database", pal.accent_text if not docs_active else pal.text_muted, 14))
 
     def _start_backend(self) -> None:
         self._search_thread = QThread(self)
@@ -381,6 +390,7 @@ class MainWindow(QMainWindow):
         is_docs = (idx == 0)
         for w in (self.sidebar_btn, self.folders_button, self.update_button, self.rebuild_button):
             w.setVisible(is_docs)
+        self._refresh_header_icons()
 
     def _on_bigdata_paths_changed(self, paths_list: list[str]) -> None:
         self.settings.bigdata_paths = list(paths_list)
@@ -1007,43 +1017,10 @@ class MainWindow(QMainWindow):
         self.preview.refresh_theme()
         self.bigdata_view.refresh_theme()
 
-    def _show_theme_menu(self) -> None:
-        menu = QMenu(self)
-        for key in VALID_THEMES:
-            pal = theme.PALETTES[key]
-            pix = QPixmap(14, 14)
-            pix.fill(Qt.GlobalColor.transparent)
-            p = QPainter(pix)
-            p.setRenderHint(QPainter.RenderHint.Antialiasing)
-            p.setBrush(QColor(pal.bg))
-            p.setPen(QColor(pal.accent))
-            p.drawRoundedRect(1, 1, 12, 12, 4, 4)
-            p.setBrush(QColor(pal.accent))
-            p.setPen(Qt.PenStyle.NoPen)
-            p.drawEllipse(4, 4, 6, 6)
-            p.end()
-            act = QAction(QIcon(pix), tr(f"theme_{key}"), menu)
-            act.setCheckable(True)
-            act.setChecked(self.settings.theme == key and not self.settings.accent_color)
-            act.triggered.connect(lambda _=False, k=key: (setattr(self.settings, "accent_color", ""), self._apply_theme_name(k), self.settings.save()))
-            menu.addAction(act)
-        menu.addSeparator()
-        pick_act = QAction(tr("accent_color") + "…", menu)
-        pick_act.triggered.connect(self._pick_quick_accent)
-        menu.addAction(pick_act)
-        menu.exec(self.theme_button.mapToGlobal(self.theme_button.rect().bottomLeft()))
-
-    def _pick_quick_accent(self) -> None:
-        cur_pal = theme.current()
-        chosen = QColorDialog.getColor(QColor(self.settings.accent_color or cur_pal.accent), self, tr("accent_color"))
-        if chosen.isValid():
-            self.settings.accent_color = chosen.name()
-            self._apply_theme_name(self.settings.theme)
-            self.settings.save()
-
     def toggle_theme(self) -> None:
-        idx = VALID_THEMES.index(self.settings.theme) if self.settings.theme in VALID_THEMES else 0
-        next_theme = VALID_THEMES[(idx + 1) % len(VALID_THEMES)]
+        """Main-screen quick toggle: strictly switches between Light and Dark mode."""
+        is_dark = QColor(theme.current().bg).lightness() < 128
+        next_theme = "light" if is_dark else "dark"
         self._apply_theme_name(next_theme)
         self.settings.save()
 
@@ -1061,6 +1038,9 @@ class MainWindow(QMainWindow):
             self.splitter.setSizes(self.settings.splitter_sizes)
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        if not self.bigdata_view.confirm_discard_on_exit():
+            event.ignore()
+            return
         self.bigdata_view.shutdown()
         self._watch_timer.stop()
         if self._watch_worker is not None and self._watch_worker.isRunning():

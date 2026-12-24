@@ -117,7 +117,13 @@ class _NativeCore:
         self._lib.docsift_big_index_progress.argtypes = []
         self._lib.docsift_big_index_progress.restype = _RustBuf
 
-        for fn in (self._lib.docsift_big_open, self._lib.docsift_big_search):
+        for fn in (
+            self._lib.docsift_big_open,
+            self._lib.docsift_big_search,
+            self._lib.docsift_big_save_edits,
+            self._lib.docsift_batch_regex_search,
+            self._lib.docsift_batch_count_and_snippet,
+        ):
             fn.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
             fn.restype = _RustBuf
 
@@ -624,6 +630,91 @@ class _NativeCore:
                 cells.append(c)
             hits.append((f_idx, rnum, boff, cells))
         return bytes_scanned, hits
+
+    def big_save_edits(
+        self,
+        path: str,
+        cache_dir: str,
+        edits: list[tuple[int, list[str]]],
+    ) -> int:
+        buf = bytearray()
+        self._pack_str(buf, path)
+        self._pack_str(buf, cache_dir)
+        buf.extend(struct.pack("<I", len(edits)))
+        for row_num, cells in edits:
+            buf.extend(struct.pack("<QI", int(row_num), len(cells)))
+            for c in cells:
+                self._pack_str(buf, c)
+        raw = bytes(buf)
+        out = self._take_bytes(self._lib.docsift_big_save_edits(raw, len(raw)))
+        mv = memoryview(out)
+        if mv[0] != 1:
+            err, _ = self._unpack_str(mv, 1)
+            raise RuntimeError(err)
+        (cnt,) = struct.unpack_from("<Q", mv, 1)
+        return cnt
+
+    def batch_regex_search(
+        self,
+        pattern: str,
+        case_sensitive: bool,
+        whole_word: bool,
+        limit: int,
+        docs: list[tuple[int, str, str]],
+    ) -> tuple[bool, list[tuple[int, int, str]]]:
+        buf = bytearray()
+        self._pack_str(buf, pattern)
+        buf.append(1 if case_sensitive else 0)
+        buf.append(1 if whole_word else 0)
+        buf.extend(struct.pack("<II", max(0, int(limit)), len(docs)))
+        for did, name, body in docs:
+            buf.extend(struct.pack("<q", int(did)))
+            self._pack_str(buf, name)
+            self._pack_str(buf, body)
+        raw = bytes(buf)
+        out = self._take_bytes(self._lib.docsift_batch_regex_search(raw, len(raw)))
+        mv = memoryview(out)
+        supported = mv[0] == 1
+        (n_hits,) = struct.unpack_from("<I", mv, 1)
+        off = 5
+        hits: list[tuple[int, int, str]] = []
+        for _ in range(n_hits):
+            did, cnt = struct.unpack_from("<qI", mv, off)
+            off += 12
+            snip, off = self._unpack_str(mv, off)
+            hits.append((did, cnt, snip))
+        return supported, hits
+
+    def batch_count_and_snippet(
+        self,
+        specs: list[tuple[str, bool, bool]],
+        case_sensitive: bool,
+        max_words: int,
+        docs: list[tuple[int, str]],
+    ) -> list[tuple[int, int, str]]:
+        buf = bytearray()
+        buf.append(1 if case_sensitive else 0)
+        buf.extend(struct.pack("<II", max_words, len(specs)))
+        for text, phrase, whole in specs:
+            self._pack_str(buf, text)
+            buf.append(1 if phrase else 0)
+            buf.append(1 if whole else 0)
+        buf.extend(struct.pack("<I", len(docs)))
+        for did, text in docs:
+            buf.extend(struct.pack("<q", int(did)))
+            self._pack_str(buf, text)
+        raw = bytes(buf)
+        out = self._take_bytes(self._lib.docsift_batch_count_and_snippet(raw, len(raw)))
+        mv = memoryview(out)
+        (n_hits,) = struct.unpack_from("<I", mv, 0)
+        off = 4
+        res: list[tuple[int, int, str]] = []
+        for _ in range(n_hits):
+            did, cnt = struct.unpack_from("<qI", mv, off)
+            off += 12
+            snip, off = self._unpack_str(mv, off)
+            res.append((did, cnt, snip))
+        return res
 
 
 def _load_core() -> _NativeCore | None:

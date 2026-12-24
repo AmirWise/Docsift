@@ -33,74 +33,74 @@ class Palette:
 
 DARK = Palette(
     name="dark",
-    bg="#0b0e14", surface="#121722", surface_alt="#19202e", border="#252e42", hover="#20283a",
-    text="#f1f5f9", text_muted="#8b9ab2",
-    accent="#3b82f6", accent_hover="#60a5fa", accent_soft="#172542", accent_strong="#93c5fd",
-    accent_text="#ffffff", highlight_bg="#713f12", highlight_fg="#fef08a",
-    danger="#ef4444", warning="#f59e0b", success="#10b981", scroll="#334155",
+    bg="#0d1017", surface="#141821", surface_alt="#1c222e", border="#2f394c", hover="#252c3b",
+    text="#f8fafc", text_muted="#a9b7cc",
+    accent="#3b82f6", accent_hover="#60a5fa", accent_soft="#1c2f4f", accent_strong="#93c5fd",
+    accent_text="#ffffff", highlight_bg="#854d0e", highlight_fg="#fef08a",
+    danger="#f87171", warning="#fbbf24", success="#34d399", scroll="#3d4961",
 )
 
 LIGHT = Palette(
     name="light",
-    bg="#f4f6fa", surface="#ffffff", surface_alt="#eef2f7", border="#dce2ec", hover="#e6ebf3",
-    text="#0f172a", text_muted="#64748b",
-    accent="#2563eb", accent_hover="#1d4ed8", accent_soft="#e7f0fe", accent_strong="#1e40af",
+    bg="#eef1f6", surface="#ffffff", surface_alt="#f8fafc", border="#cbd5e1", hover="#e2e8f0",
+    text="#0f172a", text_muted="#475569",
+    accent="#2563eb", accent_hover="#1d4ed8", accent_soft="#dbeafe", accent_strong="#1d4ed8",
     accent_text="#ffffff", highlight_bg="#fef08a", highlight_fg="#713f12",
-    danger="#dc2626", warning="#d97706", success="#059669", scroll="#cbd5e1",
+    danger="#dc2626", warning="#d97706", success="#059669", scroll="#94a3b8",
 )
 
 NORD = Palette(
     name="nord",
-    bg="#111622", surface="#171e2e", surface_alt="#1f283d", border="#2c3954", hover="#26314a",
-    text="#eceff4", text_muted="#8fa1b9",
-    accent="#38bdf8", accent_hover="#7dd3fc", accent_soft="#162c42", accent_strong="#bae6fd",
-    accent_text="#082032", highlight_bg="#78350f", highlight_fg="#fde68a",
-    danger="#f87171", warning="#fbbf24", success="#34d399", scroll="#3b4c6b",
+    bg="#141923", surface="#1b2230", surface_alt="#232c3e", border="#36435e", hover="#2c374e",
+    text="#f1f5f9", text_muted="#a6b5cc",
+    accent="#38bdf8", accent_hover="#7dd3fc", accent_soft="#1a344c", accent_strong="#bae6fd",
+    accent_text="#082032", highlight_bg="#854d0e", highlight_fg="#fef08a",
+    danger="#f87171", warning="#fbbf24", success="#34d399", scroll="#475778",
 )
 
 PAPER = Palette(
     name="paper",
-    bg="#f8f5ef", surface="#ffffff", surface_alt="#f2ede4", border="#e3dcd0", hover="#ebe4d8",
-    text="#1c1917", text_muted="#78716c",
-    accent="#0d9488", accent_hover="#0f766e", accent_soft="#e6f7f5", accent_strong="#115e59",
+    bg="#f2ede4", surface="#fcfaf6", surface_alt="#f5f0e6", border="#d6ccc0", hover="#e8dfd2",
+    text="#1c1917", text_muted="#57534e",
+    accent="#0d9488", accent_hover="#0f766e", accent_soft="#dff5f2", accent_strong="#0f766e",
     accent_text="#ffffff", highlight_bg="#fde68a", highlight_fg="#713f12",
-    danger="#dc2626", warning="#d97706", success="#059669", scroll="#d6cfc3",
+    danger="#dc2626", warning="#d97706", success="#059669", scroll="#b8ae9f",
 )
 
 EMERALD = Palette(
     name="emerald",
-    bg="#08120f", surface="#0f1d18", surface_alt="#162922", border="#233d33", hover="#1b322a",
-    text="#ecfdf5", text_muted="#86b3a3",
-    accent="#10b981", accent_hover="#34d399", accent_soft="#123226", accent_strong="#6ee7b7",
+    bg="#0a1410", surface="#101f19", surface_alt="#182d25", border="#2a473b", hover="#203b30",
+    text="#f0fdf4", text_muted="#9ec5b6",
+    accent="#10b981", accent_hover="#34d399", accent_soft="#14382a", accent_strong="#6ee7b7",
     accent_text="#042419", highlight_bg="#065f46", highlight_fg="#a7f3d0",
-    danger="#f87171", warning="#fbbf24", success="#34d399", scroll="#2c4a3f",
+    danger="#f87171", warning="#fbbf24", success="#34d399", scroll="#375c4d",
 )
 
 VIOLET = Palette(
     name="violet",
-    bg="#0b0a14", surface="#131122", surface_alt="#1b1830", border="#2c274a", hover="#231f3d",
-    text="#f3f1ff", text_muted="#9f96c4",
-    accent="#8b5cf6", accent_hover="#a78bfa", accent_soft="#241c45", accent_strong="#c4b5fd",
-    accent_text="#ffffff", highlight_bg="#4c1d95", highlight_fg="#ede9fe",
-    danger="#fb7185", warning="#fbbf24", success="#34d399", scroll="#3b3563",
+    bg="#0d0c18", surface="#151326", surface_alt="#1f1c38", border="#363059", hover="#29254a",
+    text="#f5f3ff", text_muted="#b2a9d6",
+    accent="#8b5cf6", accent_hover="#a78bfa", accent_soft="#281f4d", accent_strong="#c4b5fd",
+    accent_text="#ffffff", highlight_bg="#5b21b6", highlight_fg="#ede9fe",
+    danger="#fb7185", warning="#fbbf24", success="#34d399", scroll="#473f73",
 )
 
 CRIMSON = Palette(
     name="crimson",
-    bg="#120b0e", surface="#1b1116", surface_alt="#25181e", border="#3e2731", hover="#2f1e26",
-    text="#fff1f2", text_muted="#c495a3",
-    accent="#f43f5e", accent_hover="#fb7185", accent_soft="#3a1622", accent_strong="#fda4af",
-    accent_text="#ffffff", highlight_bg="#881337", highlight_fg="#ffe4e6",
-    danger="#fb7185", warning="#fbbf24", success="#34d399", scroll="#523542",
+    bg="#140c10", surface="#1d1217", surface_alt="#291a21", border="#492e3a", hover="#36222b",
+    text="#fff1f2", text_muted="#cfa4b2",
+    accent="#f43f5e", accent_hover="#fb7185", accent_soft="#401725", accent_strong="#fda4af",
+    accent_text="#ffffff", highlight_bg="#9f1239", highlight_fg="#ffe4e6",
+    danger="#fb7185", warning="#fbbf24", success="#34d399", scroll="#5e3c4b",
 )
 
 AMBER = Palette(
     name="amber",
-    bg="#110e09", surface="#1b160e", surface_alt="#251f14", border="#3d3321", hover="#2f2719",
-    text="#fffbeb", text_muted="#bfae8e",
-    accent="#f59e0b", accent_hover="#fbbf24", accent_soft="#362812", accent_strong="#fde68a",
+    bg="#13100a", surface="#1d180f", surface_alt="#292216", border="#4a3e28", hover="#362c1c",
+    text="#fffbeb", text_muted="#ccc0a3",
+    accent="#f59e0b", accent_hover="#fbbf24", accent_soft="#3d2c12", accent_strong="#fde68a",
     accent_text="#1f1404", highlight_bg="#78350f", highlight_fg="#fef3c7",
-    danger="#f87171", warning="#fbbf24", success="#34d399", scroll="#52442c",
+    danger="#f87171", warning="#fbbf24", success="#34d399", scroll="#5e4f34",
 )
 
 PALETTES = {
@@ -276,13 +276,18 @@ QMainWindow, QDialog, QMessageBox { background: $bg; }
 QFrame[card="true"] {
     background: $surface;
     border: 1px solid $border;
-    border-radius: 14px;
+    border-radius: 10px;
 }
 QFrame[card="true"] > QWidget { background: transparent; }
+QFrame#topToolbar {
+    background: $surface;
+    border: none;
+    border-bottom: 1px solid $border;
+}
 QFrame#searchFrame {
     background: $surface;
     border: 1px solid $border;
-    border-radius: 14px;
+    border-radius: 10px;
 }
 QFrame#searchFrame:focus-within {
     border: 1.5px solid $accent;
@@ -290,7 +295,12 @@ QFrame#searchFrame:focus-within {
 QFrame#sidebarCard {
     background: $surface;
     border: 1px solid $border;
-    border-radius: 14px;
+    border-radius: 10px;
+}
+QFrame#modePill {
+    background: $surface_alt;
+    border: 1px solid $border;
+    border-radius: 9px;
 }
 QFrame[role="divider"] { background: $border; border: none; max-height: 1px; min-height: 1px; }
 
@@ -329,15 +339,19 @@ QLineEdit#searchField {
 
 QPushButton {
     background: $surface_alt; color: $text; border: 1px solid $border;
-    border-radius: 9px; padding: 6px 13px; font-weight: 500;
+    border-radius: 8px; padding: 5px 12px; font-weight: 500;
 }
 QPushButton:hover { background: $hover; border-color: $accent; }
 QPushButton:pressed { background: $border; }
-QPushButton:disabled { color: $text_muted; border-color: $border; }
+QPushButton:disabled { color: $text_muted; border-color: $border; opacity: 0.6; }
 QPushButton[primary="true"] { background: $accent; color: $accent_text; border: none; font-weight: 600; }
 QPushButton[primary="true"]:hover { background: $accent_hover; }
 QPushButton[primary="true"]:disabled { background: $accent_soft; color: $text_muted; }
-QPushButton[danger="true"] { color: $danger; }
+QPushButton[success="true"] { background: $success; color: #052e16; border: none; font-weight: 700; }
+QPushButton[success="true"]:hover { opacity: 0.9; }
+QPushButton[danger="true"] { color: $danger; border-color: $danger; background: transparent; }
+QPushButton[danger="true"]:hover { background: $hover; }
+QPushButton[checked_edit="true"] { background: $accent_soft; color: $accent_strong; border: 1.5px solid $accent; font-weight: 600; }
 QPushButton[flat="true"] { background: transparent; border: none; color: $accent; padding: 4px 8px; }
 QPushButton[flat="true"]:hover { background: $accent_soft; border-radius: 7px; }
 QPushButton[nav="true"] {

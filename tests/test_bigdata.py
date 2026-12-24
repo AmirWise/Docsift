@@ -145,13 +145,16 @@ def test_themes_fonts_and_unlimited_settings(tmp_path: Path, monkeypatch):
 
     dlg = SettingsDialog(s)
     assert dlg.theme_combo.count() == 8
+    assert dlg.font_combo.count() <= 5
     assert dlg.max_size.value() == 0
+    assert clean == ["Sahel", "Shabnam", "Vazirmatn"]
     dlg.close()
 
 
 def test_bigdata_ui_smoke(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     monkeypatch.setenv("DOCSIFT_HOME", str(tmp_path / "home"))
+    from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QApplication
     from docsift.settings import Settings
     from docsift.ui import theme
@@ -161,11 +164,48 @@ def test_bigdata_ui_smoke(tmp_path: Path, monkeypatch):
     sample.write_text("ID,NAME,CITY\n1,Amir,Tehran\n2,Sara,Shiraz\n", encoding="utf-8")
 
     app = QApplication.instance() or QApplication([])
-    settings = Settings(update_on_launch=False, auto_watch=False)
+    settings = Settings(update_on_launch=False, auto_watch=False, theme="emerald")
     theme.apply(app, settings.theme, settings.font_family, settings.font_size)
     win = MainWindow(settings)
+    # Main-screen toggle switches strictly Light <-> Dark
+    win.toggle_theme()
+    assert win.settings.theme == "light"
+    win.toggle_theme()
+    assert win.settings.theme == "dark"
+
     win._switch_app_mode(1)
     win.bigdata_view.add_paths([str(sample)])
     assert win.bigdata_view.browse_model.rowCount() == 2
     win.bigdata_view.jump_to_row(1)
+
+    # Interactive DB edit + Undo + Redo + Rust save_edits
+    win.bigdata_view._enter_edit_mode()
+    idx = win.bigdata_view.browse_model.index(0, 1)
+    assert win.bigdata_view.browse_model.setData(idx, "Reza", Qt.ItemDataRole.EditRole)
+    assert win.bigdata_view.browse_model.data(idx) == "Reza"
+    win.bigdata_view.undo_edit()
+    assert win.bigdata_view.browse_model.data(idx) == "Amir"
+    win.bigdata_view.redo_edit()
+    assert win.bigdata_view.browse_model.data(idx) == "Reza"
+    win.bigdata_view.save_edits()
+    assert win.bigdata_view.browse_model.data(idx) == "Reza"
+    assert "Reza" in sample.read_text(encoding="utf-8")
     win.close()
+
+
+def test_rust_batch_regex_and_snippet():
+    from docsift._native import CORE
+
+    docs = [
+        (1, "notes.txt", "Persian search test with 09123456789 inside body."),
+        (2, "other.txt", "No phone numbers here."),
+    ]
+    supported, hits = CORE.batch_regex_search(r"0912\d+", False, False, 10, docs)
+    assert supported is True
+    assert len(hits) == 1
+    assert hits[0][0] == 1
+    assert hits[0][1] == 1
+
+    c_hits = CORE.batch_count_and_snippet([("Persian", False, False)], True, 40, [(1, docs[0][2])])
+    assert len(c_hits) == 1
+    assert c_hits[0][1] == 1

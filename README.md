@@ -4,6 +4,16 @@ Fast, modern, offline full-text document search powered by a **native Rust accel
 
 Point it at your folders and search in milliseconds. Docsift indexes `.pdf`, `.docx`, `.pptx`, `.xlsx`, `.odt`, `.epub`, `.md`, `.txt`, code files (`.py`, `.js`, `.ts`, `.html`, `.css`, `.sql`, etc.), and structured data (`.json`, `.yaml`, `.toml`, `.csv`, `.tsv`). Nothing leaves your machine — 100% offline, zero cloud, zero telemetry.
 
+## What's New in v0.7.5 — 128 KB Block-Bloom v3, Direct DB Editor, Unified UI & Curated Fonts
+
+- **Much Faster Multi-GB Rust Search (`bloom.rs` v3 + SWAR + `docsearch.rs`)**:
+  - Switched Block-Bloom accelerator (`.dblm` v3) to **128 KB single-probe 5-gram blocks** (93%–99.95% block skip rate: searches a 2.20 GB / 10.36M row CSV in **1.5 ms – 48.6 ms**!), auto-queued in background upon opening DBs
+  - Added **8-byte `u64` SWAR** vectorized scanning on UTF-8 & ASCII prefilters (`bigdata.rs`) and moved multi-threaded document regex search + snippet scoring natively into Rust (`docsearch.rs`)
+- **Direct Interactive Database Editor + Undo / Redo**:
+  - Toggle **Edit DB**, edit cells directly in the table or Record Inspector with full **Undo (`Ctrl+Z`) / Redo (`Ctrl+Y`)**, and commit with **✓ Save** via Rust `apply_big_edits` (in-place `<1 ms` patch or 8 MB atomic streaming rewrite) or discard with **✕**
+- **Cleaner Unified UI, Improved Contrast & Curated Bilingual Fonts**:
+  - Unified edge-to-edge top toolbar, high-contrast color palettes, Light/Dark-only quick toggle on main screen (full 8 themes + accent picker in Settings), and curated bilingual fonts (**Vazirmatn** default, **Sahel**, **Shabnam**)
+
 ## What's New in v0.7.0 — Block-Bloom Millisecond Big Data Search, 8 Themes & Bundled Fonts
 
 - **Block-Bloom Accelerator Index (`.dblm`) & Zero-Alloc Rust Search**:

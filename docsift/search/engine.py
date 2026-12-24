@@ -117,23 +117,28 @@ class SearchEngine:
             terms, expansions, whole_word=filters.whole_word, case_sensitive=filters.case_sensitive,
         )
 
-        # If case_sensitive is requested, post-filter candidates accurately using Rust/Python spans
+        # If case_sensitive is requested, post-filter candidates accurately in parallel Rust/Python
         if filters.case_sensitive and rows:
             filtered_rows: list[tuple[Document, float, str, int]] = []
             new_folders: dict[str, int] = {}
-            for doc, score, snip, _hits in rows:
-                body = self.db.get_body(doc.id)
-                title_and_name = f"{doc.name}\n{doc.title}\n"
-                combined = title_and_name + body
-                if CORE is not None:
-                    hits, new_snip = CORE.count_and_snippet(combined, specs, True, 70)
-                else:
-                    compiled = [re.compile(p) for p in patterns if p]
-                    hits = sum(len(p.findall(combined)) for p in compiled)
-                    new_snip = snip
-                if hits > 0:
-                    filtered_rows.append((doc, score, new_snip or snip, hits))
+            if CORE is not None:
+                row_map = {doc.id: (doc, score, snip) for doc, score, snip, _ in rows}
+                batch_in = [
+                    (doc.id, f"{doc.name}\n{doc.title}\n" + self.db.get_body(doc.id))
+                    for doc, _s, _sn, _h in rows
+                ]
+                for did, hits, new_snip in CORE.batch_count_and_snippet(specs, True, 70, batch_in):
+                    doc, score, old_snip = row_map[did]
+                    filtered_rows.append((doc, score, new_snip or old_snip, hits))
                     new_folders[doc.root] = new_folders.get(doc.root, 0) + hits
+            else:
+                compiled = [re.compile(p) for p in patterns if p]
+                for doc, score, snip, _hits in rows:
+                    combined = f"{doc.name}\n{doc.title}\n" + self.db.get_body(doc.id)
+                    hits = sum(len(p.findall(combined)) for p in compiled)
+                    if hits > 0:
+                        filtered_rows.append((doc, score, snip, hits))
+                        new_folders[doc.root] = new_folders.get(doc.root, 0) + hits
             rows = filtered_rows
             total = len(filtered_rows)
             folders = new_folders
@@ -158,6 +163,39 @@ class SearchEngine:
         results: list[SearchResult] = []
         folders: dict[str, int] = {}
         total_matches = 0
+
+        if CORE is not None:
+            docs_iter = list(self.db.iter_filtered_for_scan(filters))
+            doc_map = {d.id: d for d, _ in docs_iter}
+            supported, rust_hits = CORE.batch_regex_search(
+                pattern,
+                filters.case_sensitive,
+                filters.whole_word,
+                0,
+                [(d.id, d.name, b) for d, b in docs_iter],
+            )
+            if supported:
+                total_matches = len(rust_hits)
+                for did, hits, snip in rust_hits[: filters.limit]:
+                    doc = doc_map[did]
+                    results.append(SearchResult(doc=doc, score=-float(hits), snippet=snip, hits=hits))
+                    folders[doc.root] = folders.get(doc.root, 0) + hits
+                if filters.sort in (SortOrder.RELEVANCE, SortOrder.HITS):
+                    results.sort(key=lambda r: r.hits, reverse=True)
+                return SearchResponse(
+                    query=pattern,
+                    match_expr=final_pat,
+                    results=results,
+                    total=total_matches,
+                    elapsed_ms=_ms(started),
+                    highlight=[final_pat],
+                    highlight_terms=[],
+                    total_hits=sum(r.hits for r in results),
+                    folder_hits=folders,
+                    case_sensitive=filters.case_sensitive,
+                    regex_mode=True,
+                )
+
         for doc, body in self.db.iter_filtered_for_scan(filters):
             name_hits = len(compiled.findall(doc.name))
             body_matches = list(compiled.finditer(body))

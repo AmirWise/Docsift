@@ -1,5 +1,6 @@
 mod bigdata;
 mod bloom;
+mod docsearch;
 mod parsers;
 mod query;
 mod scanner;
@@ -59,6 +60,11 @@ fn write_u64(out: &mut Vec<u8>, v: u64) {
 }
 
 #[inline]
+fn write_i64(out: &mut Vec<u8>, v: i64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+#[inline]
 fn write_f64(out: &mut Vec<u8>, v: f64) {
     out.extend_from_slice(&v.to_le_bytes());
 }
@@ -90,6 +96,11 @@ fn read_packed_i64(buf: &[u8], off: &mut usize) -> Option<i64> {
     ]);
     *off += 8;
     Some(v)
+}
+
+#[inline]
+fn read_packed_u64(buf: &[u8], off: &mut usize) -> Option<u64> {
+    read_packed_i64(buf, off).map(|v| v as u64)
 }
 
 #[inline]
@@ -784,6 +795,119 @@ pub unsafe extern "C" fn docsift_big_search(ptr: *const u8, len: usize) -> RustB
             out.push(0);
             write_str(&mut out, &err);
         }
+    }
+    RustBuf::from_vec(out)
+}
+
+/// Apply edited rows `(row_number, cells)` to a Big Data CSV/TSV/JSONL/Log file natively in Rust.
+/// Input packed: str path, str cache_dir, u32 n_edits, [u64 row_num, u32 n_cells, [str cell]]
+/// Output packed: u8 ok, if ok: [u64 edited_count] else [str err]
+#[no_mangle]
+pub unsafe extern "C" fn docsift_big_save_edits(ptr: *const u8, len: usize) -> RustBuf {
+    let buf = if ptr.is_null() || len == 0 { &[] } else { slice::from_raw_parts(ptr, len) };
+    let mut off = 0usize;
+    let path = read_packed_str(buf, &mut off).unwrap_or("");
+    let cache_dir = read_packed_str(buf, &mut off).unwrap_or("");
+    let n_edits = read_packed_u32(buf, &mut off).unwrap_or(0) as usize;
+    let mut edits: Vec<(u64, Vec<String>)> = Vec::with_capacity(n_edits);
+    for _ in 0..n_edits {
+        let Some(rnum) = read_packed_u64(buf, &mut off) else { break };
+        let Some(ncells) = read_packed_u32(buf, &mut off) else { break };
+        let mut cells = Vec::with_capacity(ncells as usize);
+        for _ in 0..ncells {
+            cells.push(read_packed_str(buf, &mut off).unwrap_or("").to_string());
+        }
+        edits.push((rnum, cells));
+    }
+
+    let mut out = Vec::with_capacity(32);
+    match bigdata::apply_big_edits(path, cache_dir, &edits) {
+        Ok(cnt) => {
+            out.push(1);
+            write_u64(&mut out, cnt);
+        }
+        Err(err) => {
+            out.push(0);
+            write_str(&mut out, &err);
+        }
+    }
+    RustBuf::from_vec(out)
+}
+
+/// Multi-core Rust batch regex search across documents.
+/// Input packed: str pattern, u8 case_sensitive, u8 whole_word, u32 limit, u32 n_docs, [i64 doc_id, str name, str body]
+/// Output packed: u8 supported, u32 n_hits, [i64 doc_id, u32 hits, str snippet]
+#[no_mangle]
+pub unsafe extern "C" fn docsift_batch_regex_search(ptr: *const u8, len: usize) -> RustBuf {
+    let buf = if ptr.is_null() || len == 0 { &[] } else { slice::from_raw_parts(ptr, len) };
+    let mut off = 0usize;
+    let pattern = read_packed_str(buf, &mut off).unwrap_or("");
+    let case_sensitive = buf.get(off).copied().unwrap_or(0) != 0;
+    let whole_word = buf.get(off + 1).copied().unwrap_or(0) != 0;
+    off += 2;
+    let limit = read_packed_u32(buf, &mut off).unwrap_or(200) as usize;
+
+    let mut out = Vec::with_capacity(1024);
+    if !docsearch::is_fast_regex(pattern) {
+        out.push(0);
+        write_u32(&mut out, 0);
+        return RustBuf::from_vec(out);
+    }
+
+    let n_docs = read_packed_u32(buf, &mut off).unwrap_or(0) as usize;
+    let mut docs = Vec::with_capacity(n_docs);
+    for _ in 0..n_docs {
+        let Some(doc_id) = read_packed_i64(buf, &mut off) else { break };
+        let name = read_packed_str(buf, &mut off).unwrap_or("").to_string();
+        let body = read_packed_str(buf, &mut off).unwrap_or("").to_string();
+        docs.push(docsearch::DocRegexInput { doc_id, name, body });
+    }
+
+    let hits = docsearch::batch_regex_search(pattern, case_sensitive, whole_word, limit, &docs);
+    out.push(1);
+    write_u32(&mut out, hits.len() as u32);
+    for h in hits {
+        write_i64(&mut out, h.doc_id);
+        write_u32(&mut out, h.hits as u32);
+        write_str(&mut out, &h.snippet);
+    }
+    RustBuf::from_vec(out)
+}
+
+/// Multi-core Rust batch hit counter & snippet builder for case-sensitive document queries.
+/// Input packed: u8 case_sensitive, u32 max_words, u32 n_specs, [str text, u8 phrase, u8 whole], u32 n_docs, [i64 doc_id, str text]
+/// Output packed: u32 n_hits, [i64 doc_id, u32 hits, str snippet]
+#[no_mangle]
+pub unsafe extern "C" fn docsift_batch_count_and_snippet(ptr: *const u8, len: usize) -> RustBuf {
+    let buf = if ptr.is_null() || len == 0 { &[] } else { slice::from_raw_parts(ptr, len) };
+    let mut off = 0usize;
+    let case_sensitive = buf.get(off).copied().unwrap_or(0) != 0;
+    off += 1;
+    let max_words = read_packed_u32(buf, &mut off).unwrap_or(70) as usize;
+    let n_specs = read_packed_u32(buf, &mut off).unwrap_or(0) as usize;
+    let mut specs = Vec::with_capacity(n_specs);
+    for _ in 0..n_specs {
+        let t = read_packed_str(buf, &mut off).unwrap_or("").to_string();
+        let ph = buf.get(off).copied().unwrap_or(0) != 0;
+        let wh = buf.get(off + 1).copied().unwrap_or(0) != 0;
+        off += 2;
+        specs.push((t, ph, wh));
+    }
+    let n_docs = read_packed_u32(buf, &mut off).unwrap_or(0) as usize;
+    let mut docs = Vec::with_capacity(n_docs);
+    for _ in 0..n_docs {
+        let Some(doc_id) = read_packed_i64(buf, &mut off) else { break };
+        let txt = read_packed_str(buf, &mut off).unwrap_or("").to_string();
+        docs.push((doc_id, txt));
+    }
+
+    let res = docsearch::batch_count_and_snippet(&specs, case_sensitive, max_words, &docs);
+    let mut out = Vec::with_capacity(res.len() * 128 + 8);
+    write_u32(&mut out, res.len() as u32);
+    for (did, cnt, snip) in res {
+        write_i64(&mut out, did);
+        write_u32(&mut out, cnt as u32);
+        write_str(&mut out, &snip);
     }
     RustBuf::from_vec(out)
 }

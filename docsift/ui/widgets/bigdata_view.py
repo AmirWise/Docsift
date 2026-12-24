@@ -10,8 +10,8 @@ from pathlib import Path
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, QPointF, QRectF, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import (
-    QAction, QColor, QContextMenuEvent, QFont, QFontMetrics, QKeyEvent, QPainter,
-    QTextCharFormat, QTextLayout, QTextOption,
+    QAction, QColor, QContextMenuEvent, QFont, QFontMetrics, QKeyEvent, QKeySequence, QPainter,
+    QShortcut, QTextCharFormat, QTextLayout, QTextOption,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QComboBox, QFileDialog, QFrame, QHBoxLayout,
@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
 from ...bigdata import (
     BIGDATA_EXTENSIONS, BigFileMeta, BigSearchHit, BigSearchResponse,
     big_index_progress, cancel_big_index, cancel_big_search, open_big_file,
-    poll_big_search, read_big_rows, search_big_files,
+    poll_big_search, read_big_rows, save_big_edits, search_big_files,
 )
 from ...i18n import tr
 from ...utils import human_size
@@ -34,11 +34,99 @@ PAGE_SIZE = 256
 MAX_CACHED_PAGES = 16
 
 
+class DbEditBuffer:
+    """Tracks staged inline database cell edits with full Undo / Redo support."""
+
+    def __init__(self) -> None:
+        self.enabled: bool = False
+        self.pending: dict[tuple[str, int], list[str]] = {}
+        self.orig: dict[tuple[str, int], list[str]] = {}
+        self.undo_stack: list[tuple[str, int, int, str, str]] = []
+        self.redo_stack: list[tuple[str, int, int, str, str]] = []
+
+    def clear(self) -> None:
+        self.pending.clear()
+        self.orig.clear()
+        self.undo_stack.clear()
+        self.redo_stack.clear()
+
+    def row_cells(self, path: str, row_num: int, fallback: list[str]) -> list[str]:
+        return self.pending.get((path, row_num), fallback)
+
+    def is_cell_dirty(self, path: str, row_num: int, col_idx: int) -> bool:
+        key = (path, row_num)
+        if key not in self.pending or key not in self.orig:
+            return False
+        p = self.pending[key]
+        o = self.orig[key]
+        pv = p[col_idx] if col_idx < len(p) else ""
+        ov = o[col_idx] if col_idx < len(o) else ""
+        return pv != ov
+
+    def record_edit(
+        self, path: str, row_num: int, base_cells: list[str], col_idx: int, new_val: str
+    ) -> bool:
+        key = (path, row_num)
+        if key not in self.orig:
+            self.orig[key] = list(base_cells)
+        cur = self.pending.setdefault(key, list(base_cells))
+        if col_idx >= len(cur):
+            cur.extend([""] * (col_idx - len(cur) + 1))
+        if col_idx >= len(self.orig[key]):
+            self.orig[key].extend([""] * (col_idx - len(self.orig[key]) + 1))
+        old_val = cur[col_idx]
+        if old_val == new_val:
+            return False
+        cur[col_idx] = new_val
+        if cur == self.orig[key]:
+            self.pending.pop(key, None)
+        self.undo_stack.append((path, row_num, col_idx, old_val, new_val))
+        self.redo_stack.clear()
+        return True
+
+    def undo(self) -> tuple[str, int, int] | None:
+        if not self.undo_stack:
+            return None
+        path, row_num, col_idx, old_val, new_val = self.undo_stack.pop()
+        self.redo_stack.append((path, row_num, col_idx, old_val, new_val))
+        self._apply_raw(path, row_num, col_idx, old_val)
+        return (path, row_num, col_idx)
+
+    def redo(self) -> tuple[str, int, int] | None:
+        if not self.redo_stack:
+            return None
+        path, row_num, col_idx, old_val, new_val = self.redo_stack.pop()
+        self.undo_stack.append((path, row_num, col_idx, old_val, new_val))
+        self._apply_raw(path, row_num, col_idx, new_val)
+        return (path, row_num, col_idx)
+
+    def _apply_raw(self, path: str, row_num: int, col_idx: int, val: str) -> None:
+        key = (path, row_num)
+        cur = self.pending.get(key)
+        if cur is None:
+            orig = self.orig.get(key)
+            if orig is None:
+                return
+            cur = list(orig)
+            self.pending[key] = cur
+        if col_idx < len(cur):
+            cur[col_idx] = val
+        if key in self.orig and cur == self.orig[key]:
+            self.pending.pop(key, None)
+
+    @property
+    def dirty_rows(self) -> int:
+        return len(self.pending)
+
+
 class BigTableModel(QAbstractTableModel):
     """Virtual sliding-window table model for multi-GB CSV/TSV/JSONL/Log files in constant RAM."""
 
-    def __init__(self, parent=None) -> None:
+    edited = Signal()
+
+    def __init__(self, edit_buf: DbEditBuffer, parent=None) -> None:
         super().__init__(parent)
+        self._edit_buf = edit_buf
         self._meta: BigFileMeta | None = None
         self._pages: OrderedDict[int, list[list[str]]] = OrderedDict()
 
@@ -83,19 +171,53 @@ class BigTableModel(QAbstractTableModel):
             self._pages.popitem(last=False)
         return parsed
 
-    def row_cells(self, row: int) -> list[str]:
+    def _raw_row_cells(self, row: int) -> list[str]:
         page = self._get_page(row // PAGE_SIZE)
         local = row % PAGE_SIZE
         return page[local] if 0 <= local < len(page) else []
 
+    def row_cells(self, row: int) -> list[str]:
+        raw = self._raw_row_cells(row)
+        if self._meta is None:
+            return raw
+        return self._edit_buf.row_cells(self._meta.path, row, raw)
+
+    def flags(self, index: QModelIndex) -> Qt.ItemFlag:
+        base = super().flags(index)
+        if index.isValid() and self._edit_buf.enabled and self._meta is not None:
+            return base | Qt.ItemFlag.ItemIsEditable
+        return base
+
     def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole):
         if not index.isValid() or self._meta is None:
             return None
-        if role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole):
+        col = index.column()
+        if role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole, Qt.ItemDataRole.EditRole):
             cells = self.row_cells(index.row())
-            col = index.column()
             return cells[col] if col < len(cells) else ""
+        if role == Qt.ItemDataRole.BackgroundRole:
+            if self._edit_buf.is_cell_dirty(self._meta.path, index.row(), col):
+                return QColor(theme.current().accent_soft)
         return None
+
+    def setData(self, index: QModelIndex, value, role: int = Qt.ItemDataRole.EditRole) -> bool:
+        if (
+            not index.isValid()
+            or role != Qt.ItemDataRole.EditRole
+            or not self._edit_buf.enabled
+            or self._meta is None
+        ):
+            return False
+        raw = self._raw_row_cells(index.row())
+        if not raw and len(self._meta.headers) > 0:
+            raw = [""] * len(self._meta.headers)
+        changed = self._edit_buf.record_edit(
+            self._meta.path, index.row(), raw, index.column(), str(value)
+        )
+        if changed:
+            self.dataChanged.emit(index, index)
+            self.edited.emit()
+        return changed
 
     def headerData(self, section: int, orientation: Qt.Orientation, role: int = Qt.ItemDataRole.DisplayRole):
         if role != Qt.ItemDataRole.DisplayRole or self._meta is None:
@@ -108,8 +230,11 @@ class BigTableModel(QAbstractTableModel):
 class BigSearchModel(QAbstractTableModel):
     """Table model displaying parallel search hits across one or many massive database files."""
 
-    def __init__(self, parent=None) -> None:
+    edited = Signal()
+
+    def __init__(self, edit_buf: DbEditBuffer, parent=None) -> None:
         super().__init__(parent)
+        self._edit_buf = edit_buf
         self._hits: list[BigSearchHit] = []
         self._headers: list[str] = []
         self._multi_file = False
@@ -142,6 +267,10 @@ class BigSearchModel(QAbstractTableModel):
     def headers(self) -> list[str]:
         return self._headers
 
+    def _data_col(self, col: int) -> int:
+        prefix = 2 if self._multi_file else 1
+        return col - prefix
+
     def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:
         return 0 if parent.isValid() else len(self._hits)
 
@@ -151,22 +280,45 @@ class BigSearchModel(QAbstractTableModel):
         prefix = 2 if self._multi_file else 1
         return prefix + len(self._headers)
 
+    def flags(self, index: QModelIndex) -> Qt.ItemFlag:
+        base = super().flags(index)
+        if index.isValid() and self._edit_buf.enabled and self._data_col(index.column()) >= 0:
+            return base | Qt.ItemFlag.ItemIsEditable
+        return base
+
     def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole):
-        if not index.isValid() or role not in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole):
+        if not index.isValid():
             return None
         hit = self._hits[index.row()]
         col = index.column()
+        cidx = self._data_col(col)
+        if role == Qt.ItemDataRole.BackgroundRole:
+            if cidx >= 0 and self._edit_buf.is_cell_dirty(hit.file_path, hit.row_number, cidx):
+                return QColor(theme.current().accent_soft)
+            return None
+        if role not in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole, Qt.ItemDataRole.EditRole):
+            return None
         if self._multi_file:
             if col == 0:
                 return hit.file_name
             if col == 1:
                 return f"{hit.row_number + 1:,}"
-            cidx = col - 2
         else:
             if col == 0:
                 return f"{hit.row_number + 1:,}"
-            cidx = col - 1
-        return hit.cells[cidx] if cidx < len(hit.cells) else ""
+        cells = self._edit_buf.row_cells(hit.file_path, hit.row_number, hit.cells)
+        return cells[cidx] if 0 <= cidx < len(cells) else ""
+
+    def setData(self, index: QModelIndex, value, role: int = Qt.ItemDataRole.EditRole) -> bool:
+        cidx = self._data_col(index.column())
+        if not index.isValid() or role != Qt.ItemDataRole.EditRole or not self._edit_buf.enabled or cidx < 0:
+            return False
+        hit = self._hits[index.row()]
+        changed = self._edit_buf.record_edit(hit.file_path, hit.row_number, hit.cells, cidx, str(value))
+        if changed:
+            self.dataChanged.emit(index, index)
+            self.edited.emit()
+        return changed
 
     def headerData(self, section: int, orientation: Qt.Orientation, role: int = Qt.ItemDataRole.DisplayRole):
         if role != Qt.ItemDataRole.DisplayRole:
@@ -387,12 +539,15 @@ class BigDataView(QWidget):
         self._stream_hits_seen = 0
         self._search_t0 = 0.0
         self._file_hit_badges: dict[str, int] = {}
+        self._edit_buf = DbEditBuffer()
+        self._insp_record_key: tuple[str, int, list[str], list[str]] | None = None
+        self._syncing_insp = False
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(10)
+        root.setSpacing(8)
 
-        # -- Top Search & Action Bar --
+        # -- Unified Top Search Bar (Clean, uncluttered) --
         top_frame = QFrame(self)
         top_frame.setObjectName("searchFrame")
         top_lay = QHBoxLayout(top_frame)
@@ -454,39 +609,23 @@ class BigDataView(QWidget):
         self.cancel_search_btn.setVisible(False)
         self.cancel_search_btn.clicked.connect(cancel_big_search)
 
-        self.browse_btn = QPushButton(tr("bd_back_browse"), top_frame)
-        self.browse_btn.setVisible(False)
-        self.browse_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.browse_btn.clicked.connect(self._switch_to_browse)
-
-        self.goto_input = QLineEdit(top_frame)
-        self.goto_input.setPlaceholderText(tr("bd_goto_row"))
-        self.goto_input.setToolTip(tr("bd_goto_tooltip"))
-        self.goto_input.setFixedWidth(95)
-        self.goto_input.returnPressed.connect(self._jump_to_row_input)
-
-        self.export_btn = QPushButton(tr("bd_export_btn"), top_frame)
-        self.export_btn.setVisible(False)
-        self.export_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.export_btn.clicked.connect(self.export_hits)
-
         for w in (self.search_icon, self.search_input):
             top_lay.addWidget(w, 1 if w is self.search_input else 0)
         for w in (
             self.col_combo, self.case_btn, self.word_btn, self.regex_btn,
             self.limit_combo, self.search_btn, self.cancel_search_btn,
-            self.browse_btn, self.goto_input, self.export_btn,
         ):
             top_lay.addWidget(w)
 
         # -- Main 3-Pane Splitter: [Left DB Files & Columns | Center Grid | Right Record Inspector] --
         splitter = QSplitter(Qt.Orientation.Horizontal, self)
+        splitter.setHandleWidth(6)
 
         # Left Panel
         left_card = QFrame(self)
         left_card.setProperty("card", True)
         left_card.setMinimumWidth(220)
-        left_card.setMaximumWidth(340)
+        left_card.setMaximumWidth(330)
         llay = QVBoxLayout(left_card)
         llay.setContentsMargins(10, 10, 10, 10)
         llay.setSpacing(8)
@@ -539,34 +678,94 @@ class BigDataView(QWidget):
         llay.addWidget(self.cols_lbl)
         llay.addWidget(self.cols_list, 2)
 
-        # Center Panel (Empty state + Browse Table + Search Results Table)
+        # Center Panel (Unified Toolbar + Table Workspace)
         center_card = QFrame(self)
         center_card.setProperty("card", True)
         clay = QVBoxLayout(center_card)
-        clay.setContentsMargins(10, 10, 10, 10)
+        clay.setContentsMargins(10, 8, 10, 10)
         clay.setSpacing(6)
 
         status_row = QHBoxLayout()
+        status_row.setSpacing(6)
         self.status_lbl = QLabel("", center_card)
         self.status_lbl.setProperty("role", "muted")
         self.idx_bar = QProgressBar(center_card)
-        self.idx_bar.setFixedWidth(180)
+        self.idx_bar.setFixedWidth(150)
         self.idx_bar.setVisible(False)
         self.idx_cancel_btn = QPushButton(tr("cancel"), center_card)
         self.idx_cancel_btn.setProperty("flat", True)
         self.idx_cancel_btn.setVisible(False)
         self.idx_cancel_btn.clicked.connect(cancel_big_index)
+
+        self.browse_btn = QPushButton(tr("bd_back_browse"), center_card)
+        self.browse_btn.setVisible(False)
+        self.browse_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.browse_btn.clicked.connect(self._switch_to_browse)
+
+        self.goto_input = QLineEdit(center_card)
+        self.goto_input.setPlaceholderText(tr("bd_goto_row"))
+        self.goto_input.setToolTip(tr("bd_goto_tooltip"))
+        self.goto_input.setFixedWidth(85)
+        self.goto_input.returnPressed.connect(self._jump_to_row_input)
+
+        # Edit DB controls: clean toggle + Undo/Redo + ✓ Save + ✕ Discard
+        self.edit_btn = QPushButton(tr("bd_edit_btn"), center_card)
+        self.edit_btn.setToolTip(tr("bd_edit_tooltip"))
+        self.edit_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.edit_btn.clicked.connect(self._enter_edit_mode)
+
+        self.undo_btn = QToolButton(center_card)
+        self.undo_btn.setProperty("icon", True)
+        self.undo_btn.setToolTip(f"{tr('bd_undo_btn')} (Ctrl+Z)")
+        self.undo_btn.setEnabled(False)
+        self.undo_btn.setVisible(False)
+        self.undo_btn.clicked.connect(self.undo_edit)
+
+        self.redo_btn = QToolButton(center_card)
+        self.redo_btn.setProperty("icon", True)
+        self.redo_btn.setToolTip(f"{tr('bd_redo_btn')} (Ctrl+Y)")
+        self.redo_btn.setEnabled(False)
+        self.redo_btn.setVisible(False)
+        self.redo_btn.clicked.connect(self.redo_edit)
+
+        self.save_edit_btn = QPushButton(tr("bd_save_edits"), center_card)
+        self.save_edit_btn.setProperty("success", True)
+        self.save_edit_btn.setToolTip(tr("bd_save_edits_tooltip"))
+        self.save_edit_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.save_edit_btn.setVisible(False)
+        self.save_edit_btn.clicked.connect(self.save_edits)
+
+        self.discard_edit_btn = QPushButton(tr("bd_discard_edits"), center_card)
+        self.discard_edit_btn.setProperty("danger", True)
+        self.discard_edit_btn.setToolTip(tr("bd_discard_edits_tooltip"))
+        self.discard_edit_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.discard_edit_btn.setVisible(False)
+        self.discard_edit_btn.clicked.connect(self.discard_edits)
+
+        self.export_btn = QPushButton(tr("bd_export_btn"), center_card)
+        self.export_btn.setVisible(False)
+        self.export_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.export_btn.clicked.connect(self.export_hits)
+
         status_row.addWidget(self.status_lbl, 1)
         status_row.addWidget(self.idx_bar)
         status_row.addWidget(self.idx_cancel_btn)
+        status_row.addWidget(self.browse_btn)
+        status_row.addWidget(self.goto_input)
+        status_row.addWidget(self.edit_btn)
+        status_row.addWidget(self.undo_btn)
+        status_row.addWidget(self.redo_btn)
+        status_row.addWidget(self.save_edit_btn)
+        status_row.addWidget(self.discard_edit_btn)
+        status_row.addWidget(self.export_btn)
 
         self.table_stack = QStackedWidget(center_card)
 
-        # Empty page
+        # Empty page with friendly onboarding actions
         empty_w = QWidget(center_card)
         elay = QVBoxLayout(empty_w)
         elay.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        elay.setSpacing(10)
+        elay.setSpacing(12)
         self.empty_icon = QLabel(empty_w)
         self.empty_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.empty_title = QLabel(tr("bd_empty_title"), empty_w)
@@ -575,20 +774,35 @@ class BigDataView(QWidget):
         self.empty_sub = QLabel(tr("bd_empty_subtitle"), empty_w)
         self.empty_sub.setProperty("role", "muted")
         self.empty_sub.setWordWrap(True)
-        self.empty_sub.setMaximumWidth(460)
+        self.empty_sub.setMaximumWidth(480)
         self.empty_sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        empty_btns = QHBoxLayout()
+        empty_btns.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        empty_btns.setSpacing(10)
+        self.empty_files_btn = QPushButton(tr("bd_open_files"), empty_w)
+        self.empty_files_btn.setProperty("primary", True)
+        self.empty_files_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.empty_files_btn.clicked.connect(self.choose_files)
+        self.empty_folder_btn = QPushButton(tr("bd_open_folder"), empty_w)
+        self.empty_folder_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.empty_folder_btn.clicked.connect(self.choose_folder)
+        empty_btns.addWidget(self.empty_files_btn)
+        empty_btns.addWidget(self.empty_folder_btn)
         elay.addWidget(self.empty_icon)
         elay.addWidget(self.empty_title)
         elay.addWidget(self.empty_sub)
+        elay.addLayout(empty_btns)
 
-        self.browse_model = BigTableModel(self)
+        self.browse_model = BigTableModel(self._edit_buf, self)
+        self.browse_model.edited.connect(self._on_model_edited)
         self.browse_table = _DataTableView(center_card)
         self.browse_table.setModel(self.browse_model)
         self.browse_table.selectionModel().currentRowChanged.connect(self._on_browse_row_changed)
         self.browse_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.browse_table.customContextMenuRequested.connect(self._browse_context_menu)
 
-        self.search_model = BigSearchModel(self)
+        self.search_model = BigSearchModel(self._edit_buf, self)
+        self.search_model.edited.connect(self._on_model_edited)
         self.search_table = _DataTableView(center_card)
         self.search_table.setModel(self.search_model)
         self._hl_delegate = _CellHighlightDelegate(self.search_table)
@@ -637,6 +851,12 @@ class BigDataView(QWidget):
         self.inspector.setAlternatingRowColors(True)
         self.inspector.setWordWrap(True)
         self.inspector.cellDoubleClicked.connect(self._copy_inspector_cell)
+        self.inspector.itemChanged.connect(self._on_inspector_item_changed)
+
+        QShortcut(QKeySequence.StandardKey.Undo, self, activated=self.undo_edit)
+        QShortcut(QKeySequence.StandardKey.Redo, self, activated=self.redo_edit)
+        QShortcut(QKeySequence("Ctrl+Y"), self, activated=self.redo_edit)
+        QShortcut(QKeySequence.StandardKey.Save, self, activated=self.save_edits)
 
         rlay.addLayout(insp_hdr)
         rlay.addWidget(self.insp_sub)
@@ -668,6 +888,13 @@ class BigDataView(QWidget):
         pal = theme.current()
         self.search_icon.setPixmap(icons.pixmap("search", pal.text_muted, 17))
         self.empty_icon.setPixmap(icons.pixmap("database", pal.accent, 44))
+        self.edit_btn.setIcon(icons.icon("edit", pal.accent, 14))
+        self.undo_btn.setIcon(icons.icon("undo", pal.text, 14))
+        self.redo_btn.setIcon(icons.icon("redo", pal.text, 14))
+        self.save_edit_btn.setIcon(icons.icon("check", "#052e16", 14))
+        self.discard_edit_btn.setIcon(icons.icon("x", pal.danger, 14))
+        self.export_btn.setIcon(icons.icon("export", pal.accent, 14))
+        self.build_bloom_btn.setIcon(icons.icon("bolt", pal.warning, 14))
 
     def retranslate_ui(self) -> None:
         self.search_input.setPlaceholderText(tr("bd_search_placeholder"))
@@ -680,9 +907,19 @@ class BigDataView(QWidget):
         self.browse_btn.setText(tr("bd_back_browse"))
         self.goto_input.setPlaceholderText(tr("bd_goto_row"))
         self.goto_input.setToolTip(tr("bd_goto_tooltip"))
+        self.edit_btn.setText(tr("bd_edit_btn"))
+        self.edit_btn.setToolTip(tr("bd_edit_tooltip"))
+        self.undo_btn.setToolTip(f"{tr('bd_undo_btn')} (Ctrl+Z)")
+        self.redo_btn.setToolTip(f"{tr('bd_redo_btn')} (Ctrl+Y)")
+        self.save_edit_btn.setText(tr("bd_save_edits"))
+        self.save_edit_btn.setToolTip(tr("bd_save_edits_tooltip"))
+        self.discard_edit_btn.setText(tr("bd_discard_edits"))
+        self.discard_edit_btn.setToolTip(tr("bd_discard_edits_tooltip"))
         self.export_btn.setText(tr("bd_export_btn"))
         self.open_files_btn.setText(tr("bd_open_files"))
         self.open_folder_btn.setText(tr("bd_open_folder"))
+        self.empty_files_btn.setText(tr("bd_open_files"))
+        self.empty_folder_btn.setText(tr("bd_open_folder"))
         self.files_lbl.setText(tr("bd_files_heading"))
         self.cols_lbl.setText(tr("bd_columns_heading"))
         self.sel_all_btn.setText(tr("bd_select_all"))
@@ -744,10 +981,17 @@ class BigDataView(QWidget):
             self.paths_changed.emit(list(self._files.keys()))
             if self.files_list.currentRow() < 0 and self.files_list.count() > 0:
                 self.files_list.setCurrentRow(0)
+            # Auto-queue fast Block-Bloom indexing in background for all loaded DBs
+            for p, m in self._files.items():
+                if not m.has_bloom and p != self._active_path and p not in self._bloom_queue:
+                    self._bloom_queue.append(p)
 
     def _clear_files(self) -> None:
         cancel_big_index()
         cancel_big_search()
+        self._bloom_queue.clear()
+        self._edit_buf.clear()
+        self._set_edit_mode_ui(False)
         self._files.clear()
         self._active_path = None
         self.files_list.clear()
@@ -803,8 +1047,8 @@ class BigDataView(QWidget):
         self._switch_to_browse()
         self._update_browse_status(meta)
 
-        if not meta.fully_indexed:
-            self._start_bg_index(path)
+        if not meta.fully_indexed or not meta.has_bloom:
+            self._start_bg_index(path, build_bloom=True)
 
     def _populate_columns(self, headers: list[str]) -> None:
         self.cols_list.clear()
@@ -1074,6 +1318,131 @@ class BigDataView(QWidget):
         self.cancel_search_btn.setVisible(False)
         self.status_lbl.setText(f"{tr('error_prefix')}: {msg}")
 
+    # -- direct database editing (Edit / Undo / Redo / Save / Discard) ------
+
+    def _set_edit_mode_ui(self, enabled: bool) -> None:
+        self._edit_buf.enabled = enabled
+        triggers = (
+            QAbstractItemView.EditTrigger.DoubleClicked | QAbstractItemView.EditTrigger.EditKeyPressed
+            if enabled
+            else QAbstractItemView.EditTrigger.NoEditTriggers
+        )
+        self.browse_table.setEditTriggers(triggers)
+        self.search_table.setEditTriggers(triggers)
+        self.inspector.setEditTriggers(triggers)
+        self.edit_btn.setVisible(not enabled)
+        for w in (self.undo_btn, self.redo_btn, self.save_edit_btn, self.discard_edit_btn):
+            w.setVisible(enabled)
+        self._refresh_edit_buttons()
+        self.browse_model.layoutChanged.emit()
+        self.search_model.layoutChanged.emit()
+
+    def _refresh_edit_buttons(self) -> None:
+        self.undo_btn.setEnabled(bool(self._edit_buf.undo_stack))
+        self.redo_btn.setEnabled(bool(self._edit_buf.redo_stack))
+        dirty = self._edit_buf.dirty_rows
+        self.save_edit_btn.setEnabled(dirty > 0)
+        if self._edit_buf.enabled:
+            self.status_lbl.setText(tr("bd_editing_banner", count=dirty))
+
+    def _enter_edit_mode(self) -> None:
+        if not self._files:
+            return
+        self._set_edit_mode_ui(True)
+        # Re-render active inspector record with editable col 1
+        if self._insp_record_key is not None:
+            fpath, rnum, hdrs, base = self._insp_record_key
+            cur = self._edit_buf.row_cells(fpath, rnum, base)
+            self._show_record(hdrs, cur, self.insp_sub.text(), file_path=fpath, row_num=rnum)
+
+    def _on_model_edited(self) -> None:
+        self._refresh_edit_buttons()
+        if self._insp_record_key is not None:
+            fpath, rnum, hdrs, base = self._insp_record_key
+            cur = self._edit_buf.row_cells(fpath, rnum, base)
+            self._show_record(hdrs, cur, self.insp_sub.text(), file_path=fpath, row_num=rnum)
+
+    def undo_edit(self) -> None:
+        if not self._edit_buf.enabled:
+            return
+        res = self._edit_buf.undo()
+        if res is not None:
+            self.browse_model.layoutChanged.emit()
+            self.search_model.layoutChanged.emit()
+            self._on_model_edited()
+
+    def redo_edit(self) -> None:
+        if not self._edit_buf.enabled:
+            return
+        res = self._edit_buf.redo()
+        if res is not None:
+            self.browse_model.layoutChanged.emit()
+            self.search_model.layoutChanged.emit()
+            self._on_model_edited()
+
+    def save_edits(self) -> None:
+        if not self._edit_buf.enabled:
+            return
+        if not self._edit_buf.pending:
+            self._set_edit_mode_ui(False)
+            if self._active_path and self._active_path in self._files:
+                self._update_browse_status(self._files[self._active_path])
+            return
+
+        by_file: dict[str, list[tuple[int, list[str]]]] = {}
+        for (fpath, rnum), cells in self._edit_buf.pending.items():
+            by_file.setdefault(fpath, []).append((rnum, cells))
+
+        total_saved = 0
+        try:
+            for fpath, edits in by_file.items():
+                total_saved += save_big_edits(fpath, edits)
+                # Refresh search model cache entries & reopen file cleanly
+                for hit in self.search_model._hits:
+                    if hit.file_path == fpath and (fpath, hit.row_number) in self._edit_buf.pending:
+                        hit.cells = list(self._edit_buf.pending[(fpath, hit.row_number)])
+                self._files[fpath] = open_big_file(fpath, build_full=False)
+        except Exception as exc:
+            QMessageBox.warning(self, tr("error_prefix"), str(exc))
+            return
+
+        self._edit_buf.clear()
+        self.browse_model._pages.clear()
+        if self._active_path and self._active_path in self._files:
+            self.browse_model.update_row_count(self._files[self._active_path])
+        self._refresh_file_labels()
+        self._set_edit_mode_ui(False)
+        self.status_lbl.setText(tr("bd_saved_toast", count=total_saved))
+
+    def discard_edits(self) -> None:
+        if not self._edit_buf.enabled:
+            return
+        if self._edit_buf.pending:
+            ans = QMessageBox.question(
+                self, tr("bd_discard_edits"),
+                tr("bd_discard_confirm", count=self._edit_buf.dirty_rows),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+        self._edit_buf.clear()
+        self._set_edit_mode_ui(False)
+        if self._insp_record_key is not None:
+            fpath, rnum, hdrs, base = self._insp_record_key
+            self._show_record(hdrs, base, self.insp_sub.text(), file_path=fpath, row_num=rnum)
+        if self._active_path and self._active_path in self._files:
+            self._update_browse_status(self._files[self._active_path])
+
+    def confirm_discard_on_exit(self) -> bool:
+        if not self._edit_buf.pending:
+            return True
+        ans = QMessageBox.question(
+            self, tr("bd_discard_edits"),
+            tr("bd_discard_confirm", count=self._edit_buf.dirty_rows),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        return ans == QMessageBox.StandardButton.Yes
+
     # -- record inspector & context menus ------------------------------------
 
     def _on_browse_row_changed(self, current: QModelIndex, _prev) -> None:
@@ -1081,7 +1450,10 @@ class BigDataView(QWidget):
             return
         meta = self._files[self._active_path]
         cells = self.browse_model.row_cells(current.row())
-        self._show_record(meta.headers, cells, f"{meta.name} · Row {current.row() + 1:,}")
+        self._show_record(
+            meta.headers, cells, f"{meta.name} · Row {current.row() + 1:,}",
+            file_path=meta.path, row_num=current.row(),
+        )
 
     def _on_search_row_changed(self, current: QModelIndex, _prev) -> None:
         if not current.isValid():
@@ -1091,9 +1463,15 @@ class BigDataView(QWidget):
             return
         meta = self._files.get(hit.file_path)
         headers = meta.headers if meta else self.search_model.headers()
-        self._show_record(headers, hit.cells, f"{hit.file_name} · Row {hit.row_number + 1:,}")
+        cells = self._edit_buf.row_cells(hit.file_path, hit.row_number, hit.cells)
+        self._show_record(
+            headers, cells, f"{hit.file_name} · Row {hit.row_number + 1:,}",
+            file_path=hit.file_path, row_num=hit.row_number,
+        )
 
     def _on_search_double_clicked(self, index: QModelIndex) -> None:
+        if self._edit_buf.enabled:
+            return  # Allow double-click cell editing smoothly in Edit Mode
         hit = self.search_model.hit_at(index.row())
         if hit is None:
             return
@@ -1105,20 +1483,51 @@ class BigDataView(QWidget):
                     break
         self.jump_to_row(hit.row_number)
 
-    def _show_record(self, headers: list[str], cells: list[str], subtitle: str) -> None:
-        self._current_record = (headers, cells)
-        self.insp_sub.setText(subtitle)
-        self.inspector.setRowCount(len(headers))
-        for r, h in enumerate(headers):
-            val = cells[r] if r < len(cells) else ""
-            f_item = QTableWidgetItem(h)
-            v_item = QTableWidgetItem(val)
-            v_item.setToolTip(val)
-            self.inspector.setItem(r, 0, f_item)
-            self.inspector.setItem(r, 1, v_item)
-        self.inspector.resizeRowsToContents()
+    def _show_record(
+        self,
+        headers: list[str],
+        cells: list[str],
+        subtitle: str,
+        file_path: str = "",
+        row_num: int = -1,
+    ) -> None:
+        self._syncing_insp = True
+        try:
+            self._current_record = (headers, cells)
+            if file_path and row_num >= 0:
+                self._insp_record_key = (file_path, row_num, list(headers), list(cells))
+            self.insp_sub.setText(subtitle)
+            self.inspector.setRowCount(len(headers))
+            for r, h in enumerate(headers):
+                val = cells[r] if r < len(cells) else ""
+                f_item = QTableWidgetItem(h)
+                f_item.setFlags(f_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                v_item = QTableWidgetItem(val)
+                v_item.setToolTip(val)
+                if self._edit_buf.enabled and file_path and row_num >= 0:
+                    v_item.setFlags(v_item.flags() | Qt.ItemFlag.ItemIsEditable)
+                else:
+                    v_item.setFlags(v_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                self.inspector.setItem(r, 0, f_item)
+                self.inspector.setItem(r, 1, v_item)
+            self.inspector.resizeRowsToContents()
+        finally:
+            self._syncing_insp = False
+
+    def _on_inspector_item_changed(self, item: QTableWidgetItem) -> None:
+        if self._syncing_insp or not self._edit_buf.enabled or item.column() != 1:
+            return
+        if self._insp_record_key is None:
+            return
+        fpath, rnum, hdrs, base = self._insp_record_key
+        if self._edit_buf.record_edit(fpath, rnum, base, item.row(), item.text()):
+            self.browse_model.layoutChanged.emit()
+            self.search_model.layoutChanged.emit()
+            self._refresh_edit_buttons()
 
     def _copy_inspector_cell(self, row: int, col: int) -> None:
+        if self._edit_buf.enabled and col == 1:
+            return
         it = self.inspector.item(row, col)
         if it:
             QApplication.clipboard().setText(it.text())

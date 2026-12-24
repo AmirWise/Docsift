@@ -143,5 +143,9 @@ def cancel_big_index() -> None:
     CORE.big_cancel_index()
 
 
+def save_big_edits(path: str | Path, edits: list[tuple[int, list[str]]]) -> int:
+    return CORE.big_save_edits(str(path), bigdata_cache_dir(), edits)
+
+
 def big_index_progress() -> tuple[int, int, int]:
     return CORE.big_index_progress()

@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -1011,9 +1011,9 @@ pub fn read_big_rows(path_str: &str, start_row: u64, count: usize) -> Result<Vec
                         carry.as_slice()
                     };
                     rows.push((cur_row, format_row_cells(line_bytes, &idx)));
-                    if !carry.is_empty() {
-                        carry.clear();
-                    }
+                }
+                if !carry.is_empty() {
+                    carry.clear();
                 }
                 cur_row += 1;
                 line_start = i + 1;
@@ -1023,14 +1023,279 @@ pub fn read_big_rows(path_str: &str, start_row: u64, count: usize) -> Result<Vec
             }
         }
 
-        if line_start < n {
-            if cur_row >= start_row || check_quotes {
-                carry.extend_from_slice(&chunk[line_start..]);
-            }
+        if line_start < n && cur_row >= start_row {
+            carry.extend_from_slice(&chunk[line_start..]);
         }
     }
 
     Ok(rows)
+}
+
+fn encode_bytes_smart(text: &str, prefer_win1256: bool) -> Vec<u8> {
+    if !prefer_win1256 {
+        return text.as_bytes().to_vec();
+    }
+    let mut out = Vec::with_capacity(text.len());
+    for ch in text.chars() {
+        if (ch as u32) < 0x80 {
+            out.push(ch as u8);
+        } else if let Some(pos) = WIN1256_80_FF.iter().position(|&c| c == ch) {
+            out.push((0x80 + pos) as u8);
+        } else {
+            out.push(b'?');
+        }
+    }
+    out
+}
+
+fn format_edited_row_bytes(idx: &BigFileIndex, cells: &[String]) -> Vec<u8> {
+    if idx.is_jsonl {
+        let mut s = String::from("{");
+        for (i, h) in idx.headers.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push('"');
+            for ch in h.chars() {
+                match ch {
+                    '"' => s.push_str("\\\""),
+                    '\\' => s.push_str("\\\\"),
+                    '\n' => s.push_str("\\n"),
+                    '\r' => s.push_str("\\r"),
+                    '\t' => s.push_str("\\t"),
+                    _ => s.push(ch),
+                }
+            }
+            s.push_str("\":\"");
+            if let Some(val) = cells.get(i) {
+                for ch in val.chars() {
+                    match ch {
+                        '"' => s.push_str("\\\""),
+                        '\\' => s.push_str("\\\\"),
+                        '\n' => s.push_str("\\n"),
+                        '\r' => s.push_str("\\r"),
+                        '\t' => s.push_str("\\t"),
+                        _ => s.push(ch),
+                    }
+                }
+            }
+            s.push('"');
+        }
+        s.push('}');
+        return encode_bytes_smart(&s, idx.is_win1256);
+    }
+
+    if idx.delimiter == 0 {
+        let raw = cells.first().map(|s| s.as_str()).unwrap_or("");
+        return encode_bytes_smart(raw, idx.is_win1256);
+    }
+
+    let delim_ch = idx.delimiter as char;
+    let mut line = String::with_capacity(cells.iter().map(|c| c.len() + 2).sum());
+    for (i, c) in cells.iter().enumerate() {
+        if i > 0 {
+            line.push(delim_ch);
+        }
+        let needs_quote = c.contains(delim_ch) || c.contains('"') || c.contains('\n') || c.contains('\r');
+        if needs_quote {
+            line.push('"');
+            for ch in c.chars() {
+                if ch == '"' {
+                    line.push_str("\"\"");
+                } else {
+                    line.push(ch);
+                }
+            }
+            line.push('"');
+        } else {
+            line.push_str(c);
+        }
+    }
+    encode_bytes_smart(&line, idx.is_win1256)
+}
+
+/// Resolve exact `(line_start_abs, content_end_before_crlf_abs)` byte offsets of `target_row`.
+fn resolve_row_span(idx: &BigFileIndex, target_row: u64) -> Result<(u64, u64), String> {
+    if target_row >= idx.total_rows {
+        return Err(format!("row {} out of range", target_row));
+    }
+    let cp_idx = ((target_row / idx.stride) as usize).min(idx.checkpoints.len().saturating_sub(1));
+    let mut abs_pos = idx.checkpoints[cp_idx];
+    let mut cur_row = cp_idx as u64 * idx.stride;
+
+    let mut f = File::open(&idx.path).map_err(|e| format!("open failed: {e}"))?;
+    f.seek(SeekFrom::Start(abs_pos)).map_err(|e| format!("seek failed: {e}"))?;
+
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut in_quotes = false;
+    let check_quotes = idx.delimiter != 0;
+    let mut line_start_abs = abs_pos;
+    let mut last_byte_was_cr = false;
+
+    loop {
+        let n = f.read(&mut buf).map_err(|e| format!("read failed: {e}"))?;
+        if n == 0 {
+            if cur_row == target_row && line_start_abs <= abs_pos {
+                let end = if last_byte_was_cr { abs_pos.saturating_sub(1) } else { abs_pos };
+                return Ok((line_start_abs, end));
+            }
+            return Err(format!("row {} not found", target_row));
+        }
+        for &b in &buf[..n] {
+            if check_quotes && b == b'"' {
+                in_quotes = !in_quotes;
+                last_byte_was_cr = false;
+            } else if b == b'\n' && !in_quotes {
+                if cur_row == target_row {
+                    let content_end = if last_byte_was_cr { abs_pos.saturating_sub(1) } else { abs_pos };
+                    return Ok((line_start_abs, content_end));
+                }
+                cur_row += 1;
+                abs_pos += 1;
+                line_start_abs = abs_pos;
+                last_byte_was_cr = false;
+                continue;
+            } else {
+                last_byte_was_cr = b == b'\r';
+            }
+            abs_pos += 1;
+        }
+    }
+}
+
+/// Apply row edits `(row_number, new_cells)` directly in Rust:
+/// - In-place seek+write (`< 1 ms` even on multi-GB files) when all edited rows keep identical byte length.
+/// - High-speed 8 MB streaming atomic rewrite when any row grows/shrinks.
+pub fn apply_big_edits(
+    path_str: &str,
+    cache_dir: &str,
+    edits: &[(u64, Vec<String>)],
+) -> Result<u64, String> {
+    if edits.is_empty() {
+        return Ok(0);
+    }
+
+    // Deduplicate edits per row_number (keep latest value) & sort ascending
+    let mut dedup: HashMap<u64, Vec<String>> = HashMap::new();
+    for (rnum, cells) in edits {
+        dedup.insert(*rnum, cells.clone());
+    }
+    let mut sorted: Vec<(u64, Vec<String>)> = dedup.into_iter().collect();
+    sorted.sort_by_key(|(r, _)| *r);
+
+    // Ensure full sparse index so resolve_row_span is exact even on huge files
+    let idx = build_sparse_index(path_str, cache_dir)?;
+
+    struct ResolvedEdit {
+        start: u64,
+        end: u64,
+        new_bytes: Vec<u8>,
+    }
+    let mut resolved = Vec::with_capacity(sorted.len());
+    let mut all_same_len = true;
+    for (rnum, cells) in &sorted {
+        let (start, end) = resolve_row_span(&idx, *rnum)?;
+        let new_bytes = format_edited_row_bytes(&idx, cells);
+        if new_bytes.len() as u64 != end.saturating_sub(start) {
+            all_same_len = false;
+        }
+        resolved.push(ResolvedEdit { start, end, new_bytes });
+    }
+    resolved.sort_by_key(|e| e.start);
+
+    // Always remove stale Bloom index because row contents changed
+    if !cache_dir.is_empty() {
+        let bp = bloom::bloom_file_path(cache_dir, &idx.path, idx.file_size, idx.mtime_secs);
+        let _ = fs::remove_file(&bp);
+    }
+
+    if all_same_len {
+        let mut wf = OpenOptions::new()
+            .write(true)
+            .open(path_str)
+            .map_err(|e| format!("open for write failed: {e}"))?;
+        for e in &resolved {
+            wf.seek(SeekFrom::Start(e.start)).map_err(|err| format!("seek failed: {err}"))?;
+            wf.write_all(&e.new_bytes).map_err(|err| format!("write failed: {err}"))?;
+        }
+        wf.flush().map_err(|e| format!("flush failed: {e}"))?;
+        drop(wf);
+
+        // Keep sparse checkpoints valid, just refresh has_bloom=false & mtime in store
+        store().lock().unwrap().remove(path_str);
+        return Ok(resolved.len() as u64);
+    }
+
+    // Length-changing atomic streaming rewrite (multi-GB safe)
+    if !cache_dir.is_empty() {
+        let dp = cache_file_path(cache_dir, &idx.path, idx.file_size, idx.mtime_secs);
+        let _ = fs::remove_file(&dp);
+    }
+    store().lock().unwrap().remove(path_str);
+
+    let orig_path = Path::new(path_str);
+    let tmp_path = orig_path.with_extension(format!(
+        "{}.docsift_edit_tmp",
+        orig_path.extension().and_then(|s| s.to_str()).unwrap_or("dat")
+    ));
+    let bak_path = orig_path.with_extension(format!(
+        "{}.docsift_edit_bak",
+        orig_path.extension().and_then(|s| s.to_str()).unwrap_or("dat")
+    ));
+
+    let copy_res: Result<(), String> = (|| {
+        let mut src = File::open(orig_path).map_err(|e| format!("open source failed: {e}"))?;
+        let mut dst = File::create(&tmp_path).map_err(|e| format!("create temp failed: {e}"))?;
+        let mut buf = vec![0u8; 8 * 1024 * 1024];
+        let mut cursor = 0u64;
+
+        let copy_range = |src: &mut File, dst: &mut File, buf: &mut [u8], mut len: u64| -> Result<(), String> {
+            while len > 0 {
+                let to_read = (len as usize).min(buf.len());
+                let n = src.read(&mut buf[..to_read]).map_err(|e| format!("read failed: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                dst.write_all(&buf[..n]).map_err(|e| format!("write failed: {e}"))?;
+                len -= n as u64;
+            }
+            Ok(())
+        };
+
+        for e in &resolved {
+            if e.start > cursor {
+                src.seek(SeekFrom::Start(cursor)).map_err(|err| format!("seek failed: {err}"))?;
+                copy_range(&mut src, &mut dst, &mut buf, e.start - cursor)?;
+            }
+            dst.write_all(&e.new_bytes).map_err(|err| format!("write failed: {err}"))?;
+            cursor = e.end;
+        }
+        if idx.file_size > cursor {
+            src.seek(SeekFrom::Start(cursor)).map_err(|err| format!("seek failed: {err}"))?;
+            copy_range(&mut src, &mut dst, &mut buf, idx.file_size - cursor)?;
+        }
+        dst.flush().map_err(|e| format!("flush failed: {e}"))?;
+        Ok(())
+    })();
+
+    if let Err(err) = copy_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    let _ = fs::remove_file(&bak_path);
+    fs::rename(orig_path, &bak_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("swap backup failed: {e}")
+    })?;
+    if let Err(e) = fs::rename(&tmp_path, orig_path) {
+        let _ = fs::rename(&bak_path, orig_path);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("swap final failed: {e}"));
+    }
+    let _ = fs::remove_file(&bak_path);
+
+    Ok(resolved.len() as u64)
 }
 
 fn format_row_cells(line_bytes: &[u8], idx: &BigFileIndex) -> Vec<String> {
@@ -1096,6 +1361,11 @@ pub struct BigSearchHit {
     pub cells: Vec<String>,
 }
 
+#[inline(always)]
+const fn has_zero_byte_u64(x: u64) -> bool {
+    x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080 != 0
+}
+
 #[inline]
 fn find_subslice_icase(haystack: &[u8], needle_lower: &[u8]) -> bool {
     if needle_lower.is_empty() {
@@ -1109,39 +1379,103 @@ fn find_subslice_icase(haystack: &[u8], needle_lower: &[u8]) -> bool {
     let nlen = needle_lower.len();
     let limit = haystack.len() - nlen + 1;
 
-    for i in 0..limit {
-        let b = haystack[i];
-        if b == first || b == first_upper {
-            let mut ok = true;
-            for j in 1..nlen {
-                if haystack[i + j].to_ascii_lowercase() != needle_lower[j] {
-                    ok = false;
-                    break;
+    let mut i = 0usize;
+    if first == first_upper {
+        // Non-alphabetic (e.g. digits): SWAR 8-byte fast skip
+        let mask = (first as u64) * 0x0101_0101_0101_0101;
+        while i + 8 <= limit {
+            let w = u64::from_ne_bytes(haystack[i..i + 8].try_into().unwrap());
+            if !has_zero_byte_u64(w ^ mask) {
+                i += 8;
+                continue;
+            }
+            for k in i..i + 8 {
+                if haystack[k] == first && haystack[k + 1..k + nlen].eq_ignore_ascii_case(&needle_lower[1..]) {
+                    return true;
                 }
             }
-            if ok {
-                return true;
-            }
+            i += 8;
         }
+    } else {
+        let mask_lo = (first as u64) * 0x0101_0101_0101_0101;
+        let mask_hi = (first_upper as u64) * 0x0101_0101_0101_0101;
+        while i + 8 <= limit {
+            let w = u64::from_ne_bytes(haystack[i..i + 8].try_into().unwrap());
+            if !has_zero_byte_u64(w ^ mask_lo) && !has_zero_byte_u64(w ^ mask_hi) {
+                i += 8;
+                continue;
+            }
+            for k in i..i + 8 {
+                let b = haystack[k];
+                if (b == first || b == first_upper)
+                    && haystack[k + 1..k + nlen].eq_ignore_ascii_case(&needle_lower[1..])
+                {
+                    return true;
+                }
+            }
+            i += 8;
+        }
+    }
+
+    while i < limit {
+        let b = haystack[i];
+        if (b == first || b == first_upper)
+            && haystack[i + 1..i + nlen].eq_ignore_ascii_case(&needle_lower[1..])
+        {
+            return true;
+        }
+        i += 1;
     }
     false
 }
 
 #[inline]
 fn find_subslice_exact(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() {
+    let nlen = needle.len();
+    if nlen == 0 {
         return true;
     }
-    if needle.len() > haystack.len() {
+    if nlen > haystack.len() {
         return false;
     }
-    let first = needle[0];
-    let nlen = needle.len();
-    let limit = haystack.len() - nlen + 1;
-    for i in 0..limit {
-        if haystack[i] == first && haystack[i..i + nlen] == needle[..] {
-            return true;
+    // Probe the rarest byte (prefer non-0xD8/0xD9 UTF-8 Persian lead bytes!)
+    let mut probe_pos = 0usize;
+    for (idx, &b) in needle.iter().enumerate() {
+        if !matches!(b, 0xD8 | 0xD9 | 0xDA | 0xDB | b' ') {
+            probe_pos = idx;
+            break;
         }
+    }
+    let probe = needle[probe_pos];
+    let mask = (probe as u64) * 0x0101_0101_0101_0101;
+    let max_start = haystack.len() - nlen;
+
+    let mut p = probe_pos;
+    let end_p = max_start + probe_pos;
+    while p + 8 <= end_p + 1 {
+        let w = u64::from_ne_bytes(haystack[p..p + 8].try_into().unwrap());
+        if !has_zero_byte_u64(w ^ mask) {
+            p += 8;
+            continue;
+        }
+        for k in p..p + 8 {
+            if haystack[k] == probe {
+                let start = k - probe_pos;
+                if haystack[start..start + nlen] == needle[..] {
+                    return true;
+                }
+            }
+        }
+        p += 8;
+    }
+    while p <= end_p {
+        if haystack[p] == probe {
+            let start = p - probe_pos;
+            if haystack[start..start + nlen] == needle[..] {
+                return true;
+            }
+        }
+        p += 1;
     }
     false
 }
@@ -1153,10 +1487,25 @@ fn find_2byte_exact(haystack: &[u8], pair: [u8; 2]) -> bool {
     }
     let b0 = pair[0];
     let b1 = pair[1];
-    let mut i = 0usize;
-    let limit = haystack.len() - 1;
-    while i < limit {
-        if haystack[i] == b0 && haystack[i + 1] == b1 {
+    // Scan for second byte (UTF-8 payload byte is ~10x rarer than lead byte 0xD8/0xD9) using 8-byte SWAR!
+    let mask1 = (b1 as u64) * 0x0101_0101_0101_0101;
+    let mut i = 1usize;
+    let n = haystack.len();
+    while i + 8 <= n {
+        let w = u64::from_ne_bytes(haystack[i..i + 8].try_into().unwrap());
+        if !has_zero_byte_u64(w ^ mask1) {
+            i += 8;
+            continue;
+        }
+        for k in i..i + 8 {
+            if haystack[k] == b1 && haystack[k - 1] == b0 {
+                return true;
+            }
+        }
+        i += 8;
+    }
+    while i < n {
+        if haystack[i] == b1 && haystack[i - 1] == b0 {
             return true;
         }
         i += 1;
@@ -2360,6 +2709,28 @@ mod tests {
         assert!(snap.bloom_used);
         assert!(snap.blocks_skipped > 0, "skipped={} total={}", snap.blocks_skipped, snap.blocks_total);
         assert_eq!(snap.per_file_hits, vec![1, 1, 1]);
+
+        // Test Rust direct database editing:
+        // 1) In-place same-length edit on shard 0 (row 15000: نرگس -> زهرا, identical UTF-8 byte length)
+        // 1) In-place same-length edit on shard 0 (row 15000: نرگس -> زهرا, identical UTF-8 byte length)
+        let edited_same = vec!["15000".to_string(), "زهرا رادمهر".to_string(), "کرمانشاه".to_string(), "09997770000".to_string()];
+        let n_patched = apply_big_edits(&paths[0], &c_str, &[(15000, edited_same)]).unwrap();
+        assert_eq!(n_patched, 1);
+        let meta_after = open_big_file(&paths[0], &c_str).unwrap();
+        assert_eq!(meta_after.total_rows, 22000);
+        let rows_after = read_big_rows(&paths[0], 15000, 1).unwrap();
+        assert_eq!(rows_after[0].1[1], "زهرا رادمهر");
+        assert_eq!(rows_after[0].1[3], "09997770000");
+
+        // 2) Length-changing streaming rewrite on shard 0
+        let edited_grow = vec!["15000".to_string(), "سارا محمدی جدید طولانی تر".to_string(), "تهران, مرکز".to_string(), "09121234567".to_string()];
+        let n_rewrote = apply_big_edits(&paths[0], &c_str, &[(15000, edited_grow)]).unwrap();
+        assert_eq!(n_rewrote, 1);
+        let _ = open_big_file(&paths[0], &c_str).unwrap();
+        let rows_grown = read_big_rows(&paths[0], 15000, 2).unwrap();
+        assert_eq!(rows_grown[0].1[1], "سارا محمدی جدید طولانی تر");
+        assert_eq!(rows_grown[0].1[2], "تهران, مرکز");
+        assert_eq!(rows_grown[1].0, 15001);
 
         let _ = fs::remove_dir_all(&dir);
     }

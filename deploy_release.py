@@ -20,9 +20,9 @@ if not token:
     sys.exit(1)
 
 repo = "AmirWise/Docsift"
-tag = "v0.7.0"
+tag = "v0.7.5"
 
-body = """# Docsift v0.7.0 — Millisecond Bloom Big Data Search, 8 Themes & Vazirmatn UI
+body = """# Docsift v0.7.5 — Hyper-Fast Rust Engine (128 KB Bloom v3 & SWAR), Live DB Editor & Unified UI
 
 [English](#english) | [فارسی](#fa)
 
@@ -31,48 +31,46 @@ body = """# Docsift v0.7.0 — Millisecond Bloom Big Data Search, 8 Themes & Vaz
 <a name="english"></a>
 ## 🚀 English
 
-**Docsift v0.7.0** massively upgrades Big Data search speed, multi-file concurrency, visual polish, and customization — powered by a **zero-allocation multi-core Rust engine** (`docsift_core` v0.7.0) and a new **bit-sliced Block-Bloom Accelerator (`.dblm`)** alongside bundled typography (**Vazirmatn**, **Sahel**, **Inter**, **JetBrains Mono**) and **8 curated themes + custom accent picker**.
+**Docsift v0.7.5** doubles down on **Rust core performance** (`docsift_core` v0.7.5), introduces **direct inline database editing with Undo/Redo**, simplifies typography to **3 curated Persian+English fonts**, and redesigns the UI around a unified edge-to-edge workspace with clear high-contrast palettes and a dedicated **Light ↔ Dark** toggle on the main header.
 
-### ⚡ What's New in v0.7.0
+### ⚡ What's New in v0.7.5
 
-- **Ultra-Fast Concurrent Multi-File Big Data Search (Unlimited DB Size)**:
-  - **Bit-Sliced Block-Bloom Accelerator (`.dblm`)**: Click **⚡ Build Fast Index** once to build `.didx + .dblm` in a single sequential pass; subsequent multi-GB searches skip 99%+ of non-matching 512 KB blocks and finish in **milliseconds**.
-  - **1+ GB/s Zero-Allocation Cold Scan & Fair Multi-File Scheduling**: Round-robin chunk interleaving ensures **all selected files** are searched simultaneously without one file starving others, streaming results live into the table at 60fps with per-file hit counts and **Unlimited (All)** mode.
-  - **No 50 GB Limit**: Removed file-size caps across both Documents and Big Data modes for massive enterprise databases.
-- **Redesigned Modern UI, 8 Themes & Bundled Fonts**:
-  - **Default Font `Vazirmatn` + Bundled Fonts**: Bundled `Vazirmatn`, `Sahel`, `Inter`, and `JetBrains Mono` (plus any system font), adjustable font size (`8–18 pt`), and table density (`Compact` / `Comfortable` / `Spacious`).
-  - **8 Color Themes + Custom Accent Color**: Obsidian Dark, Clean Light, Midnight Nord, Warm Paper, Emerald Forest, Royal Violet, Crimson Slate, Amber Espresso, plus one-click custom accent color picker.
-  - **In-Cell Search Highlighting & Clean Header**: Matched terms highlight directly inside grid cells (`QTextLayout` delegate), with a streamlined workspace mode pill and elevated result cards.
+- **Dramatically Faster Search in Rust**:
+  - **128 KB Single-Probe Block-Bloom v3 (`bloom.rs`)**: Eliminates block saturation on massive numeric/Persian DBs (up to **99.95% blocks skipped** -> searches a 2.20 GB / 10.36M row CSV in **1.5 ms – 48.6 ms**!), auto-queued in background when opening files.
+  - **8-Byte SWAR Scanning + `docsearch.rs`**: Vectorized `u64` byte prefiltering in `bigdata.rs`, plus multi-core batch document regex search and snippet scoring in Rust.
+- **Direct Interactive Database Editing (`Edit DB`, `Ctrl+Z` / `Ctrl+Y` / `Ctrl+S`)**:
+  - Toggle **Edit DB** to edit cells directly inside Browse tables, Search results, or Record Inspector with full **Undo / Redo**, saving atomically via Rust (`apply_big_edits`: `<1 ms` in-place patch or 8 MB streaming atomic rewrite) with **✓ Save** or cancelling with **✕ Discard**.
+- **Cleaner UI, Contrast Palettes & Curated Fonts**:
+  - Unified toolbar strip, high-contrast palettes, **Light ↔ Dark** main-screen switcher (full 8 themes & accent picker inside Settings), and **3 curated bilingual fonts** (**Vazirmatn** default, **Sahel**, **Shabnam**).
 
 ### 📦 Downloads for Windows (64-bit)
 
 | File | Type | Description |
 |---|---|---|
-| **`Docsift-0.7.0-Setup.exe`** | **Installer (Recommended)** | Standard Windows wizard installer with Desktop shortcut and uninstaller |
-| **`Docsift-0.7.0-portable.zip`** | **Portable** | Standalone zero-install archive. Extract and run `Docsift.exe` |
+| **`Docsift-0.7.5-Setup.exe`** | **Installer (Recommended)** | Standard Windows wizard installer with Desktop shortcut and uninstaller |
+| **`Docsift-0.7.5-portable.zip`** | **Portable** | Standalone zero-install archive. Extract and run `Docsift.exe` |
 
 ---
 
 <a name="fa"></a>
 ## 🇮🇷 فارسی
 
-نسخه **Docsift v0.7.0** با بازطراحی کامل رابط کاربری، ارتقای چشمگیر سرعت موتور **Rust** و اضافه شدن ایندکس **Block-Bloom** آماده شد تا دیتابیس‌های بسیار حجیم (بدون محدودیت ۵۰ گیگابایت) را به‌صورت هم‌زمان بین تمام فایل‌ها در چند میلی‌ثانیه جستجو کند.
+نسخه **Docsift v0.7.5** با تمرکز ویژه روی حداکثر استفاده از **Rust**، جهش واقعی سرعت جستجو در دیتابیس‌های چندگیگابایتی، افزودن قابلیت **ویرایش مستقیم دیتابیس با Undo/Redo**، پالت رنگی خوانا و رابط کاربری یکپارچه و ساده منتشر شد.
 
-### ✨ ویژگی‌های جدید نسخه 0.7.0
+### ✨ ویژگی‌های جدید نسخه 0.7.5
 
-- **سرعت بسیار بالا و جستجوی هم‌زمان بین تمام فایل‌ها (بدون محدودیت حجم)**:
-  - **شتاب‌دهنده Block-Bloom (`.dblm`)**: با زدن دکمه **⚡ ساخت ایندکس سریع**، دیتابیس‌های چندگیگابایتی با پرش هوشمند از بلوک‌های غیرمرتبط در چند میلی‌ثانیه جستجو می‌شوند.
-  - **نمایش زنده نتایج و عدالت بین فایل‌ها**: جستجو به‌صورت هم‌زمان و Round-Robin بین همه فایل‌های انتخاب‌شده اجرا می‌شود تا هیچ فایلی از قلم نیفتد؛ همراه با نمایش زنده ردیف‌ها، سرعت خواندن (`MB/s`) و حالت **نامحدود (همه)**.
-  - **حذف محدودیت ۵۰ گیگابایت**: رفع سقف حجم در تنظیمات و موتور پردازش برای دیتابیس‌های سازمانی بزرگ.
-- **رابط کاربری مدرن‌تر، ۸ پوسته رنگی و فونت پیش‌فرض وزیرمتن**:
-  - **فونت پیش‌فرض وزیرمتن (Vazirmatn)** همراه با **ساحل (Sahel)**، **Inter** و **JetBrains Mono** + امکان انتخاب تمام فونت‌های سیستم و تغییر اندازه فونت و تراکم جدول.
-  - **۸ تم رنگی + انتخاب رنگ دلخواه (Accent)**: تاریک، روشن، نورد، کاغذی، زمردی، بنفش رویال، زرشکی و کهربایی + انتخابگر رنگ آزاد.
-  - **هایلایت درون سلول جدول و نوار بالایی تمیزتر**: نمایش رنگی عبارت‌های پیدا شده داخل هر سلول جدول و کارت‌های مدرن‌تر نتایج.
+- **سرعت بسیار بالاتر با هسته توسعه‌یافته Rust**:
+  - **فیلتر Block-Bloom v3 (بلوک‌های ۱۲۸ کیلوبایتی)**: حل کامل مشکل اشباع بلوک‌ها و پرش تا **۹۹.۹۵٪** بلوک‌ها (جستجو در فایل ۲.۲ گیگابایتی ۱۰ میلیون ردیفی در **۱.۵ تا ۴۸ میلی‌ثانیه**!) + ساخت خودکار ایندکس در پس‌زمینه.
+  - **اسکن SWAR و ماژول `docsearch.rs`**: پردازش ۸ بایتی در هر سیکل برای اسکن خام و اجرای موازی جستجوی Regex و امتیازدهی اسناد در Rust.
+- **ویرایش مستقیم دیتابیس با Undo / Redo**:
+  - با زدن دکمه **ویرایش** وارد حالت ویرایش شوید، خانه‌های جدول یا پنل جزئیات را تغییر دهید، از **برگشت (`Ctrl+Z`)** و **جلو (`Ctrl+Y`)** استفاده کنید و با زدن تیک (**ذخیره**) تغییرات را مستقیماً توسط Rust در فایل ذخیره (یا با ضربدر لغو) کنید.
+- **رابط کاربری یکپارچه، فونت‌های محدود دوزبانه و سوییچ سریع Light/Dark**:
+  - حذف کارت‌های شلوغ و جزیره‌ای، پالت‌های پرکنتراست و خوانا، دکمه **تغییر سریع حالت روشن و تاریک** در صفحه اصلی (و ۸ تم کامل در تنظیمات) و فقط فونت‌های دوزبانه استاندارد (**وزیرمتن پیش‌فرض، ساحل، شبنم**).
 
 ### 📦 فایل‌های دانلودی ویندوز (۶۴ بیتی)
 
-- **`Docsift-0.7.0-Setup.exe` (پیشنهادی):** فایل نصب‌کننده استاندارد ویندوز.
-- **`Docsift-0.7.0-portable.zip`:** نسخه پرتابل و بدون نیاز به نصب.
+- **`Docsift-0.7.5-Setup.exe` (پیشنهادی):** فایل نصب‌کننده استاندارد ویندوز.
+- **`Docsift-0.7.5-portable.zip`:** نسخه پرتابل و بدون نیاز به نصب.
 """
 
 
@@ -81,7 +79,7 @@ def create_or_update_release():
     payload = {
         "tag_name": tag,
         "target_commitish": "main",
-        "name": "Docsift v0.7.0 — Millisecond Bloom Big Data Search, 8 Themes & Vazirmatn UI",
+        "name": "Docsift v0.7.5 — 128 KB Bloom v3 Rust Search, Live DB Editor & Unified UI",
         "body": body,
         "draft": False,
         "prerelease": False,
@@ -196,13 +194,13 @@ if __name__ == "__main__":
     rel_id, _upload_base, assets = create_or_update_release()
     upload_asset(
         rel_id,
-        "dist_installer/Docsift-0.7.0-Setup.exe",
+        "dist_installer/Docsift-0.7.5-Setup.exe",
         "application/vnd.microsoft.portable-executable",
         assets,
     )
     upload_asset(
         rel_id,
-        "dist_installer/Docsift-0.7.0-portable.zip",
+        "dist_installer/Docsift-0.7.5-portable.zip",
         "application/zip",
         assets,
     )

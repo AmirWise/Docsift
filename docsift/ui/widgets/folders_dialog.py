@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor, QFontDatabase, QIcon, QPainter, QPixmap
+from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox, QColorDialog, QComboBox, QDialog, QFileDialog, QFormLayout, QGroupBox,
     QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QPushButton,
@@ -97,22 +97,19 @@ class SettingsDialog(QDialog):
         self._refresh_accent_preview()
         self.theme_combo.currentIndexChanged.connect(lambda: self._refresh_accent_preview())
 
-        # Font selector (bundled fonts first with Vazirmatn default, then system fonts)
+        # Font selector: curated bilingual (Persian + English) fonts only
         self.font_combo = QComboBox(gen_group)
         self.font_combo.setEditable(False)
         bundled_loaded = ui_fonts.clean_font_families(ui_fonts.load_project_fonts(paths.fonts_dir()))
-        preferred_order = ["Vazirmatn", "Sahel", "Inter", "JetBrains Mono"]
-        ordered_bundled = [f for f in preferred_order if f in bundled_loaded] + [
-            f for f in bundled_loaded if f not in preferred_order
-        ]
-        all_sys = [f for f in QFontDatabase.families() if not f.startswith("@")]
-        seen_fonts: set[str] = set()
-        for f in ordered_bundled + all_sys:
-            if f not in seen_fonts:
-                seen_fonts.add(f)
-                tag = f"{f}  ★" if f == "Vazirmatn" else f
-                self.font_combo.addItem(tag, f)
-        target_font = settings.font_family or "Vazirmatn"
+        curated = ["Vazirmatn", "Sahel", "Shabnam"]
+        choices = [f for f in curated if f in bundled_loaded] or ["Vazirmatn"]
+        for sys_fallback in ("Tahoma", "Segoe UI"):
+            if sys_fallback not in choices:
+                choices.append(sys_fallback)
+        for f in choices:
+            label = f"{f}  ★" if f == "Vazirmatn" else f
+            self.font_combo.addItem(label, f)
+        target_font = settings.font_family if settings.font_family in choices else "Vazirmatn"
         f_idx = self.font_combo.findData(target_font)
         if f_idx >= 0:
             self.font_combo.setCurrentIndex(f_idx)

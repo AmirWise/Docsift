@@ -160,6 +160,32 @@ _SVGS: dict[str, str] = {
         '<rect x="3" y="3" width="18" height="18" rx="2"/>'
         '<path d="M3 9h18M3 15h18M9 3v18"/></svg>'
     ),
+    "edit": (
+        '<svg viewBox="0 0 24 24" fill="none" stroke="{c}" stroke-width="2" '
+        'stroke-linecap="round" stroke-linejoin="round">'
+        '<path d="M12 20h9"/>'
+        '<path d="M16.5 3.5a2.121 2.121 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>'
+    ),
+    "undo": (
+        '<svg viewBox="0 0 24 24" fill="none" stroke="{c}" stroke-width="2" '
+        'stroke-linecap="round" stroke-linejoin="round">'
+        '<path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></svg>'
+    ),
+    "redo": (
+        '<svg viewBox="0 0 24 24" fill="none" stroke="{c}" stroke-width="2" '
+        'stroke-linecap="round" stroke-linejoin="round">'
+        '<path d="M21 7v6h-6"/><path d="M3 17a9 9 0 0 1 9-9 9 9 0 0 1 6 2.3L21 13"/></svg>'
+    ),
+    "check": (
+        '<svg viewBox="0 0 24 24" fill="none" stroke="{c}" stroke-width="2.4" '
+        'stroke-linecap="round" stroke-linejoin="round">'
+        '<polyline points="20 6 9 17 4 12"/></svg>'
+    ),
+    "x": (
+        '<svg viewBox="0 0 24 24" fill="none" stroke="{c}" stroke-width="2.4" '
+        'stroke-linecap="round" stroke-linejoin="round">'
+        '<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>'
+    ),
 }
 
 
