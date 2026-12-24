@@ -4,12 +4,17 @@ __pycache__/
 *.egg-info/
 build/
 dist/
+dist_installer/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
 
+# rust
+rust/**/target/
+
 # environments
 .venv/
+.venv-build/
 venv/
 env/
 
@@ -19,7 +24,7 @@ env/
 .DS_Store
 Thumbs.db
 
-# local index & logs (the app keeps these in the user data dir, but just in case)
+# local index & logs
 *.sqlite3
 *.sqlite3-wal
 *.sqlite3-shm

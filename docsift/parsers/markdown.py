@@ -4,9 +4,10 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from .._native import CORE
 from ..models import ParsedDocument
-from ..utils import clean_text
-from .base import guess_title, read_text
+from ..utils import clean_text, content_hash, word_count
+from .base import ParseError, guess_title, read_text
 
 _FRONT_MATTER = re.compile(r"\A---[ \t]*\n(.*?)\n---[ \t]*\n", re.S)
 _FM_TITLE = re.compile(r"^title:\s*[\"']?(.+?)[\"']?\s*$", re.M)
@@ -23,6 +24,12 @@ _TABLE_RULE = re.compile(r"^[ \t]*\|?[ \t]*:?-{2,}:?[ \t]*(\|[ \t]*:?-{2,}:?[ \t
 
 
 def parse(path: Path, max_chars: int) -> ParsedDocument:
+    if CORE is not None:
+        ok, title, text, chash, wc = CORE.parse_text_file(str(path), max_chars)
+        if not ok:
+            raise ParseError(text)
+        return ParsedDocument(text=text, title=title, content_hash=chash, word_count=wc)
+
     raw = read_text(path, max_chars * 4).replace("\r\n", "\n")
     title = ""
 
@@ -50,4 +57,9 @@ def parse(path: Path, max_chars: int) -> ParsedDocument:
     text = text.replace("|", " ")
 
     text = clean_text(text)[:max_chars]
-    return ParsedDocument(text=text, title=title or guess_title(text))
+    return ParsedDocument(
+        text=text,
+        title=title or guess_title(text),
+        content_hash=content_hash(raw.encode("utf-8", errors="ignore")),
+        word_count=word_count(text),
+    )

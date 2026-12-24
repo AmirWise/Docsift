@@ -11,6 +11,7 @@ class SortOrder(str, Enum):
     MODIFIED = "modified"
     NAME = "name"
     SIZE = "size"
+    HITS = "hits"
 
 
 @dataclass(slots=True)
@@ -27,6 +28,8 @@ class FileEntry:
 class ParsedDocument:
     text: str
     title: str = ""
+    content_hash: str = ""
+    word_count: int = 0
 
 
 @dataclass(slots=True)
@@ -42,6 +45,8 @@ class Document:
     title: str = ""
     word_count: int = 0
     error: str | None = None
+    content_hash: str = ""
+    pinned: bool = False
 
     @property
     def type_label(self) -> str:
@@ -53,15 +58,23 @@ class SearchFilters:
     extensions: set[str] | None = None  # None means "any"
     root: str | None = None
     modified_after: float | None = None
+    modified_before: float | None = None
     min_size: int | None = None
     max_size: int | None = None
     sort: SortOrder = SortOrder.RELEVANCE
     limit: int = 200
+    whole_word: bool = False
+    case_sensitive: bool = False
+    regex_mode: bool = False
+    pinned_only: bool = False
 
     def is_active(self) -> bool:
         return any(
-            v is not None
-            for v in (self.extensions, self.root, self.modified_after, self.min_size, self.max_size)
+            v is not None and v is not False
+            for v in (
+                self.extensions, self.root, self.modified_after, self.modified_before,
+                self.min_size, self.max_size, self.pinned_only or None,
+            )
         )
 
 
@@ -81,9 +94,12 @@ class SearchResponse:
     total: int
     elapsed_ms: float
     highlight: list[str] = field(default_factory=list)  # regex sources for the preview
+    highlight_terms: list[tuple[str, bool, bool]] = field(default_factory=list)  # (text, is_phrase, whole_word)
     fuzzy_terms: dict[str, list[str]] = field(default_factory=dict)
     total_hits: int = 0  # query matches across the returned documents
     folder_hits: dict[str, int] = field(default_factory=dict)  # matches per indexed folder
+    case_sensitive: bool = False
+    regex_mode: bool = False
     error: str | None = None
 
 
@@ -119,3 +135,21 @@ class IndexStats:
     roots: list[str]
     last_indexed: float | None
     db_bytes: int
+    pinned: int = 0
+    duplicates: int = 0
+
+
+@dataclass(slots=True)
+class SavedSearch:
+    id: int
+    name: str
+    query: str
+    filters_json: str
+    created_at: float
+
+
+@dataclass(slots=True)
+class DuplicateGroup:
+    content_hash: str
+    size: int
+    docs: list[Document]

@@ -1,8 +1,4 @@
-"""Colours and the application stylesheet.
-
-Everything visual that isn't a custom-painted widget is driven from here, so
-tweaking the look means editing a palette or the QSS template below.
-"""
+"""Modern color palettes and QSS styling for Docsift."""
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
@@ -30,47 +26,69 @@ class Palette:
     highlight_bg: str
     highlight_fg: str
     danger: str
+    warning: str
+    success: str
     scroll: str
 
 
 DARK = Palette(
     name="dark",
-    bg="#0f1117", surface="#161922", surface_alt="#1e2230", border="#2a3142", hover="#242a3a",
-    text="#f1f5f9", text_muted="#94a3b8",
-    accent="#3b82f6", accent_hover="#60a5fa", accent_soft="#1e293b", accent_strong="#93c5fd",
+    bg="#0b0e14", surface="#121722", surface_alt="#19202e", border="#252e42", hover="#20283a",
+    text="#f1f5f9", text_muted="#8b9ab2",
+    accent="#3b82f6", accent_hover="#60a5fa", accent_soft="#172542", accent_strong="#93c5fd",
     accent_text="#ffffff", highlight_bg="#713f12", highlight_fg="#fef08a",
-    danger="#ef4444", scroll="#334155",
+    danger="#ef4444", warning="#f59e0b", success="#10b981", scroll="#334155",
 )
 
 LIGHT = Palette(
     name="light",
-    bg="#f8fafc", surface="#ffffff", surface_alt="#f1f5f9", border="#e2e8f0", hover="#e2e8f0",
+    bg="#f4f6fa", surface="#ffffff", surface_alt="#eef2f7", border="#dce2ec", hover="#e6ebf3",
     text="#0f172a", text_muted="#64748b",
-    accent="#2563eb", accent_hover="#1d4ed8", accent_soft="#eff6ff", accent_strong="#1e40af",
+    accent="#2563eb", accent_hover="#1d4ed8", accent_soft="#e7f0fe", accent_strong="#1e40af",
     accent_text="#ffffff", highlight_bg="#fef08a", highlight_fg="#713f12",
-    danger="#dc2626", scroll="#cbd5e1",
+    danger="#dc2626", warning="#d97706", success="#059669", scroll="#cbd5e1",
 )
 
+NORD = Palette(
+    name="nord",
+    bg="#111622", surface="#171e2e", surface_alt="#1f283d", border="#2c3954", hover="#26314a",
+    text="#eceff4", text_muted="#8fa1b9",
+    accent="#38bdf8", accent_hover="#7dd3fc", accent_soft="#162c42", accent_strong="#bae6fd",
+    accent_text="#082032", highlight_bg="#78350f", highlight_fg="#fde68a",
+    danger="#f87171", warning="#fbbf24", success="#34d399", scroll="#3b4c6b",
+)
+
+PAPER = Palette(
+    name="paper",
+    bg="#f8f5ef", surface="#ffffff", surface_alt="#f2ede4", border="#e3dcd0", hover="#ebe4d8",
+    text="#1c1917", text_muted="#78716c",
+    accent="#0d9488", accent_hover="#0f766e", accent_soft="#e6f7f5", accent_strong="#115e59",
+    accent_text="#ffffff", highlight_bg="#fde68a", highlight_fg="#713f12",
+    danger="#dc2626", warning="#d97706", success="#059669", scroll="#d6cfc3",
+)
+
+PALETTES = {
+    "dark": DARK,
+    "light": LIGHT,
+    "nord": NORD,
+    "paper": PAPER,
+}
+
 _TYPE_COLOURS = {
-    # Documents
     ".pdf": "#ef4444",
     ".docx": "#3b82f6",
     ".odt": "#0284c7",
     ".epub": "#a855f7",
-    # Text & Notes
     ".txt": "#06b6d4",
     ".text": "#06b6d4",
     ".rtf": "#06b6d4",
     ".log": "#64748b",
     ".md": "#8b5cf6",
     ".markdown": "#8b5cf6",
-    # Sheets & Data
     ".xlsx": "#10b981",
     ".csv": "#10b981",
     ".tsv": "#10b981",
-    # Presentations
     ".pptx": "#f97316",
-    # Code & Scripts
     ".py": "#eab308",
     ".js": "#f59e0b",
     ".jsx": "#f59e0b",
@@ -83,7 +101,6 @@ _TYPE_COLOURS = {
     ".sh": "#22c55e",
     ".bat": "#22c55e",
     ".ps1": "#22c55e",
-    # Config & Markup
     ".json": "#14b8a6",
     ".yaml": "#14b8a6",
     ".yml": "#14b8a6",
@@ -106,7 +123,7 @@ def current() -> Palette:
 
 
 def palette_named(name: str) -> Palette:
-    return LIGHT if name == "light" else DARK
+    return PALETTES.get(name, DARK)
 
 
 def type_color(ext: str) -> str:
@@ -168,13 +185,30 @@ QFrame[card="true"] {
     border-radius: 14px;
 }
 QFrame[card="true"] > QWidget { background: transparent; }
+QFrame#searchFrame {
+    background: $surface;
+    border: 1px solid $border;
+    border-radius: 14px;
+}
+QFrame#searchFrame:focus-within {
+    border: 1.5px solid $accent;
+}
+QFrame#sidebarCard {
+    background: $surface;
+    border: 1px solid $border;
+    border-radius: 14px;
+}
 QFrame[role="divider"] { background: $border; border: none; max-height: 1px; min-height: 1px; }
 
 QLabel { background: transparent; border: none; }
 QLabel[role="muted"] { color: $text_muted; }
-QLabel[role="brand"] { font-size: ${size_xl}pt; font-weight: 700; }
+QLabel[role="brand"] { font-size: ${size_xl}pt; font-weight: 700; letter-spacing: -0.3px; }
 QLabel[role="title"] { font-size: ${size_lg}pt; font-weight: 600; }
 QLabel[role="heading"] { font-size: ${size_md}pt; font-weight: 600; }
+QLabel[role="section"] {
+    font-size: ${size_sm}pt; font-weight: 700; color: $text_muted;
+    text-transform: uppercase; letter-spacing: 0.6px; padding: 4px 6px 2px 6px;
+}
 QLabel[role="empty-title"] { font-size: ${size_lg}pt; font-weight: 600; }
 QLabel[role="empty-glyph"] {
     font-size: ${size_glyph}pt; color: $accent; background: $accent_soft;
@@ -182,7 +216,11 @@ QLabel[role="empty-glyph"] {
 }
 QLabel[role="pill"] {
     background: $surface_alt; color: $text_muted; border: 1px solid $border;
-    border-radius: 9px; padding: 2px 8px;
+    border-radius: 8px; padding: 2px 8px; font-size: ${size_sm}pt;
+}
+QLabel[role="badge-accent"] {
+    background: $accent_soft; color: $accent_strong; border: 1px solid $border;
+    border-radius: 8px; padding: 2px 8px; font-size: ${size_sm}pt; font-weight: 600;
 }
 
 QLineEdit {
@@ -191,47 +229,61 @@ QLineEdit {
 }
 QLineEdit:focus { border: 1px solid $accent; }
 QLineEdit#searchField {
-    background: $surface; font-size: ${size_search}pt; padding: 12px 16px;
-    border: 1px solid $border; border-radius: 16px;
+    background: transparent; font-size: ${size_search}pt; padding: 10px 6px;
+    border: none; border-radius: 0px;
 }
-QLineEdit#searchField:focus { border: 2px solid $accent; padding: 11px 15px; }
 
 QPushButton {
     background: $surface_alt; color: $text; border: 1px solid $border;
-    border-radius: 9px; padding: 7px 14px;
+    border-radius: 9px; padding: 6px 13px; font-weight: 500;
 }
-QPushButton:hover { background: $hover; }
+QPushButton:hover { background: $hover; border-color: $accent; }
 QPushButton:pressed { background: $border; }
-QPushButton:disabled { color: $text_muted; }
+QPushButton:disabled { color: $text_muted; border-color: $border; }
 QPushButton[primary="true"] { background: $accent; color: $accent_text; border: none; font-weight: 600; }
 QPushButton[primary="true"]:hover { background: $accent_hover; }
 QPushButton[primary="true"]:disabled { background: $accent_soft; color: $text_muted; }
 QPushButton[danger="true"] { color: $danger; }
 QPushButton[flat="true"] { background: transparent; border: none; color: $accent; padding: 4px 8px; }
-QPushButton[flat="true"]:hover { background: $accent_soft; }
+QPushButton[flat="true"]:hover { background: $accent_soft; border-radius: 7px; }
+QPushButton[nav="true"] {
+    background: transparent; border: none; border-radius: 8px;
+    padding: 6px 10px; text-align: left; font-weight: 500; color: $text;
+}
+QPushButton[nav="true"]:hover { background: $hover; }
+QPushButton[nav="true"]:checked { background: $accent_soft; color: $accent_strong; font-weight: 600; }
 
 QToolButton {
     background: transparent; color: $text; border: 1px solid transparent;
-    border-radius: 9px; padding: 6px 10px;
+    border-radius: 8px; padding: 5px 8px;
 }
 QToolButton:hover { background: $hover; }
 QToolButton::menu-indicator { image: none; width: 0; }
 QToolButton[chip="true"] {
     background: $surface_alt; color: $text_muted; border: 1px solid $border;
-    border-radius: 14px; padding: 4px 12px;
+    border-radius: 13px; padding: 4px 11px; font-size: ${size_sm}pt;
 }
 QToolButton[chip="true"]:hover { color: $text; background: $hover; }
 QToolButton[chip="true"]:checked {
     background: $accent_soft; border-color: $accent; color: $accent_strong; font-weight: 600;
 }
+QToolButton[mode="true"] {
+    background: $surface_alt; color: $text_muted; border: 1px solid $border;
+    border-radius: 7px; padding: 4px 8px; font-size: ${size_sm}pt; font-weight: 600;
+}
+QToolButton[mode="true"]:hover { color: $text; background: $hover; }
+QToolButton[mode="true"]:checked {
+    background: $accent_soft; border-color: $accent; color: $accent_strong;
+}
 QToolButton[icon="true"] {
     background: $surface_alt; border: 1px solid $border; border-radius: 9px;
     padding: 5px 9px; font-size: ${size_md}pt;
 }
+QToolButton[icon="true"]:hover { background: $hover; border-color: $accent; }
 
 QComboBox {
     background: $surface_alt; border: 1px solid $border; border-radius: 9px;
-    padding: 5px 26px 5px 10px; min-height: 18px;
+    padding: 4px 24px 4px 10px; min-height: 20px;
 }
 QComboBox:hover { background: $hover; }
 QComboBox:on { border-color: $accent; }
@@ -253,27 +305,26 @@ QListWidget::item { padding: 7px 8px; border-radius: 6px; color: $text; }
 QListWidget::item:hover { background: $hover; }
 QListWidget::item:selected { background: $accent_soft; color: $text; }
 
-QTextEdit, QPlainTextEdit {
+QPlainTextEdit, QTextBrowser, QTextEdit {
     background: $surface_alt; border: 1px solid $border; border-radius: 10px; padding: 10px;
     selection-background-color: $accent; selection-color: $accent_text;
 }
-QTextEdit#previewBody { line-height: 150%; }
 
-QScrollBar:vertical { background: transparent; width: 10px; margin: 2px 2px 2px 0; }
+QScrollBar:vertical { background: transparent; width: 8px; margin: 2px 2px 2px 0; }
 QScrollBar::handle:vertical { background: $scroll; border-radius: 4px; min-height: 28px; }
 QScrollBar::handle:vertical:hover { background: $text_muted; }
-QScrollBar:horizontal { background: transparent; height: 10px; margin: 0 2px 2px 2px; }
+QScrollBar:horizontal { background: transparent; height: 8px; margin: 0 2px 2px 2px; }
 QScrollBar::handle:horizontal { background: $scroll; border-radius: 4px; min-width: 28px; }
 QScrollBar::handle:horizontal:hover { background: $text_muted; }
 QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; }
 QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
 
 QSplitter::handle { background: transparent; }
-QSplitter::handle:horizontal { width: 12px; }
+QSplitter::handle:horizontal { width: 10px; }
 
 QProgressBar {
     background: $surface_alt; border: none; border-radius: 4px;
-    max-height: 8px; min-height: 8px; text-align: center; color: transparent;
+    max-height: 6px; min-height: 6px; text-align: center; color: transparent;
 }
 QProgressBar::chunk { background: $accent; border-radius: 4px; }
 
@@ -300,6 +351,13 @@ QSpinBox {
 QSpinBox:focus { border-color: $accent; }
 QSpinBox::up-button, QSpinBox::down-button { width: 0; border: none; }
 
+QTabWidget::pane { border: 1px solid $border; border-radius: 10px; background: $surface; padding: 6px; }
+QTabBar::tab {
+    background: $surface_alt; color: $text_muted; border: 1px solid $border;
+    border-radius: 8px; padding: 6px 14px; margin-right: 4px;
+}
+QTabBar::tab:selected { background: $accent_soft; color: $accent_strong; border-color: $accent; font-weight: 600; }
+
 QGroupBox {
     border: 1px solid $border; border-radius: 10px; margin-top: 12px; padding: 12px 8px 6px 8px;
 }
@@ -315,9 +373,10 @@ def stylesheet(p: Palette, font_family: str, font_size: int) -> str:
     return _QSS.substitute(
         **asdict(p),
         font_rule=font_rule,
+        size_sm=max(font_size - 1, 8),
         size_md=font_size + 1,
-        size_lg=font_size + 4,
+        size_lg=font_size + 3,
         size_xl=font_size + 5,
-        size_search=font_size + 4,
+        size_search=font_size + 3,
         size_glyph=font_size + 14,
     )

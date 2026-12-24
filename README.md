@@ -1,54 +1,54 @@
 # Docsift
 
-Fast, modern, offline full-text document search on your own disk with multilingual support (English, Persian, Arabic).
+Fast, modern, offline full-text document search powered by a **native Rust acceleration core** (`docsift_core`), **SQLite FTS5**, and **Qt (PySide6)**, with first-class multilingual support (English, Persian, Arabic).
 
-Point it at your folders, let it index, and search at the speed of thought. Docsift searches `.pdf`, `.docx`, `.pptx`, `.xlsx`, `.odt`, `.epub`, `.md`, `.txt`, code files (`.py`, `.js`, `.ts`, `.html`, `.css`, `.sql`, etc.), and structured data (`.json`, `.yaml`, `.toml`, `.csv`, `.tsv`). Nothing leaves your machine — 100% offline, zero cloud, zero telemetry.
+Point it at your folders and search in milliseconds. Docsift indexes `.pdf`, `.docx`, `.pptx`, `.xlsx`, `.odt`, `.epub`, `.md`, `.txt`, code files (`.py`, `.js`, `.ts`, `.html`, `.css`, `.sql`, etc.), and structured data (`.json`, `.yaml`, `.toml`, `.csv`, `.tsv`). Nothing leaves your machine — 100% offline, zero cloud, zero telemetry.
 
-## Features
+## What's New in v0.5.0
 
-- **Blazing Fast & Incremental**: SQLite FTS5 with BM25 ranking (prioritizing title and filename hits over body). Only changed/new files are re-indexed.
-- **Multilingual & Persian/Arabic Normalization**: Full letter unification (ی/ي/ك/ک/ة/ه/آ/ا), tatweel stripping, Persian/Arabic digit normalization, and zero-width non-joiner (ZWNJ / نیم‌فاصله) matching.
-- **Rich Document Formats**:
-  - Documents: `.pdf`, `.docx`, `.odt`, `.epub`
-  - Presentations & Spreadsheets: `.pptx`, `.xlsx`, `.csv`, `.tsv`
-  - Notes & Markup: `.md`, `.txt`, `.rtf`, `.log`
-  - Code & Config: `.py`, `.js`, `.jsx`, `.ts`, `.tsx`, `.html`, `.css`, `.sql`, `.sh`, `.bat`, `.ps1`, `.json`, `.yaml`, `.yml`, `.toml`, `.xml`, `.ini`, `.cfg`, `.env`, `.tex`
-- **Advanced Query Directives**:
-  - `ext:pdf,docx` or `folder:work` to instantly scope searches
-  - `name:budget` to match filenames directly
-  - `title:report` to match document titles
-  - Prefix matching (`financ` finds `financial`, `finance`)
-  - Exact phrases (`"quarterly report"`)
-  - Exclusions (`-draft`) and alternatives (`revenue OR profit`)
-- **Smart Typo Tolerance (Fuzzy)**: Automatically suggests and includes close matches when words are misspelled.
-- **Modern UI & UX**:
-  - Obsidian Dark and Clean Light themes with file-type color badges
-  - Real-time preview with hit counter, hit highlighting, and match navigation (`F3` / `Shift+F3`)
-  - Drag & drop folders into the window to index immediately
-  - Right-click context menu (Open, Reveal, Copy Path, Copy Name, Copy Snippet, Find Similar)
-  - Export search results to CSV (Excel-ready with UTF-8 BOM) or JSON (`Ctrl+E`)
-  - Keyboard shortcuts dialog (`F1` / `Ctrl+?`)
-  - Full RTL layout for Persian / Arabic
+- **Native Rust Core (`rust/docsift_core`)**:
+  - Multi-threaded parallel folder scanner and batch text/code/Markdown/HTML parser
+  - Streaming XML extraction for `.docx` (including headers, footers & footnotes), `.pptx` (including speaker notes), `.xlsx` (all sheets + inline strings), `.odt`, and `.epub`
+  - Single-pass Unicode presentation-form & PDF ligature folding (`ﬁ` → `fi`, `ﺳﻼﻡ` → `سلام`), Persian/Arabic unification, ZWNJ handling, and content hashing
+  - Sub-millisecond Damerau-Levenshtein + Jaro-Winkler fuzzy matching over the full vocabulary
+  - Fast Rust highlight span matching for instant document previews
+- **Modern, High-Speed UI**:
+  - Collapsible sidebar with Library views (All, Pinned, Modified Today, Duplicates, Unreadable), Folders, File Type facets, and Saved Searches (`Ctrl+B`)
+  - 4 polished themes: Obsidian Dark, Clean Light, Midnight Nord, Warm Paper (`Ctrl+Shift+T`)
+  - Crisp SVG vector icons, zero-HTML `QTextLayout` result cards, and `QPlainTextEdit` + lazy `QSyntaxHighlighter` preview pane
+  - Rendered Markdown & CSV table preview toggle (`Text` / `Rendered`), in-preview quick find, reading-time pill, and document pinning
+- **Higher Search Accuracy & Power Features**:
+  - Search mode toggles: Case Sensitive (`Aa`), Whole Word (`\b`), Regular Expressions (`.*` or `/pattern/`), Fuzzy (`≈`)
+  - Persian compound/affix variant matching (`کتابها` matches `کتاب‌ها`)
+  - Proximity search (`NEAR(word1 word2, 5)`), size filters (`size:>1mb`, `size:<500kb`), and date filters (`modified:today`, `after:2026-01-01`, `before:2026-12-31`)
+  - Background auto-watch sync for modified folders
+  - Duplicate file detector & Index Health / Unreadable files inspector
+  - Export results to CSV, JSON, or Markdown (`Ctrl+E`)
+- **90%+ Smaller Packaging**: Lean PyInstaller spec (stripped WebEngine/QML/3D/MKL bloat) + Rust core (~365 KB).
 
-## Installation & Setup
+## Setup & Development
 
-Requires Python 3.11+.
+Requires Python 3.11+ (and optionally Rust/Cargo to rebuild `docsift_core`):
 
 ```bash
-git clone https://github.com/AmirWise/docsift.git
-cd docsift
+git clone https://github.com/AmirWise/Docsift.git
+cd Docsift
 python -m venv .venv
-# Windows: .venv\Scriptsctivate
+# Windows: .venv\Scripts\activate
 # macOS/Linux: source .venv/bin/activate
 pip install -r requirements.txt
 python -m docsift
 ```
 
-Or install in editable development mode:
+To rebuild the native Rust core:
 
 ```bash
-pip install -e .
-docsift
+cd rust/docsift_core
+cargo test
+cargo build --release
+# Windows: copy target\release\docsift_core.dll ..\..\docsift\docsift_core.dll
+# Linux:   cp target/release/libdocsift_core.so ../../docsift/libdocsift_core.so
+# macOS:   cp target/release/libdocsift_core.dylib ../../docsift/libdocsift_core.dylib
 ```
 
 ## Search Syntax & Examples
@@ -59,27 +59,13 @@ docsift
 | `"exit code"` | Exact phrase |
 | `finance -draft` | Documents with finance, excluding draft |
 | `cats OR dogs` | Documents with either word |
+| `NEAR(budget 2026, 5)` | Words within 5 tokens of each other |
+| `/error\s+\d{3}/` | Regular expression search |
 | `budget ext:pdf,docx` | Search for budget only in PDF and Word docs |
 | `report folder:finance` | Scope search to finance folder |
-| `name:invoice` | Match files with invoice in the filename |
-| `title:annual` | Match files with annual in the title |
-| `بانکی` / `حساب های بانکی` | Matches Persian/Arabic documents with exact normalization and half-space tolerance |
-
-## Keyboard Shortcuts
-
-- `Ctrl+K` / `Ctrl+F` / `Ctrl+L` — Focus search field
-- `↓` (Down Arrow) — Move focus from search into results list
-- `Enter` / `Ctrl+O` — Open selected document with default system app
-- `Shift+Enter` / `Ctrl+Shift+O` — Reveal file in File Explorer / Finder
-- `Ctrl+C` — Copy full path of selected document to clipboard
-- `F3` / `Shift+F3` — Next / previous match in preview pane
-- `Ctrl++` / `Ctrl+-` — Zoom in / out text in preview pane
-- `Ctrl+E` — Export current search results to CSV or JSON
-- `F5` — Update index (scan for changed files)
-- `Ctrl+Shift+T` — Toggle light / dark theme
-- `Ctrl+,` — Open settings and folders dialog
-- `F1` — Open keyboard shortcuts cheat sheet
-- `Esc` — Clear search bar
+| `size:>1mb modified:week` | Files larger than 1 MB modified in the past week |
+| `name:invoice` / `title:annual` | Match filename or document title |
+| `کتابها` / `حساب های بانکی` | Matches Persian/Arabic variants and half-space forms |
 
 ## Testing
 

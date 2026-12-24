@@ -1,7 +1,7 @@
 """Walk folders and yield candidate files.
 
-Uses os.scandir directly rather than Path.rglob: it's noticeably faster on
-big trees because the dir-entry type and stat come back from one syscall.
+Uses the multi-threaded Rust scanner (`CORE.scan_roots`) when available,
+falling back to `os.scandir` in pure Python.
 """
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 from typing import Callable, Iterable, Iterator
 
+from .._native import CORE
 from ..models import FileEntry
 
 
@@ -18,10 +19,24 @@ def scan(
     excluded_dirs: set[str],
     should_stop: Callable[[], bool] = lambda: False,
 ) -> Iterator[FileEntry]:
-    for root in roots:
-        root = Path(root)
-        if not root.is_dir():
-            continue
+    root_list = [Path(r) for r in roots if Path(r).is_dir()]
+    if not root_list:
+        return
+
+    if CORE is not None and not should_stop():
+        raw_entries = CORE.scan_roots(
+            [str(r) for r in root_list],
+            list(extensions),
+            list(excluded_dirs),
+            0,  # let Indexer track skipped (empty / oversized) files accurately
+        )
+        for path_str, root_str, size, mtime in raw_entries:
+            if should_stop():
+                return
+            yield FileEntry(path=Path(path_str), root=Path(root_str), size=size, mtime=mtime)
+        return
+
+    for root in root_list:
         stack = [str(root)]
         while stack:
             current = stack.pop()

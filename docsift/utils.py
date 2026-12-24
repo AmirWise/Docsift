@@ -6,16 +6,21 @@ from datetime import datetime
 from pathlib import Path
 from typing import Iterable, Iterator, Sequence, TypeVar
 
+from ._native import CORE
 from .i18n import tr
 
 T = TypeVar("T")
 
-_HSPACE = re.compile(r"[ \t\f\v ]+")
+_HSPACE = re.compile(r"[ \t\f\v\u00A0]+")
 _BLANK_LINES = re.compile(r"\n[ \t]*\n(?:[ \t]*\n)+")
 
 
 def clean_text(text: str) -> str:
     """Normalise whitespace but keep paragraph breaks, which make snippets nicer."""
+    if not text:
+        return ""
+    if CORE is not None:
+        return CORE.clean_text(text)
     text = text.replace("\x00", "").replace("\r\n", "\n").replace("\r", "\n")
     text = _HSPACE.sub(" ", text)
     text = _BLANK_LINES.sub("\n\n", text)
@@ -23,7 +28,18 @@ def clean_text(text: str) -> str:
 
 
 def word_count(text: str) -> int:
+    if not text:
+        return 0
+    if CORE is not None:
+        return CORE.word_count(text)
     return len(text.split())
+
+
+def content_hash(data: bytes) -> str:
+    if CORE is not None:
+        return CORE.content_hash(data)
+    import hashlib
+    return hashlib.blake2b(data, digest_size=16).hexdigest()
 
 
 def human_size(num: float) -> str:
@@ -43,7 +59,7 @@ def format_date(ts: float) -> str:
 def relative_time(ts: float, now: float | None = None) -> str:
     diff = (now if now is not None else time.time()) - ts
     if diff < 45:
-        return tr("just now")
+        return tr("just_now")
     if diff < 3600:
         return tr("min_ago", min=int(diff // 60))
     if diff < 86400:

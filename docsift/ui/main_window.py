@@ -6,27 +6,31 @@ import json
 import logging
 from pathlib import Path
 
-from PySide6.QtCore import QByteArray, QMetaObject, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QByteArray, QMetaObject, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QCloseEvent, QDragEnterEvent, QDropEvent, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QApplication, QDialog, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QLabel, QMainWindow,
-    QMessageBox, QPushButton, QSplitter, QStackedWidget, QToolButton, QVBoxLayout, QWidget,
+    QApplication, QDialog, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QInputDialog, QLabel,
+    QMainWindow, QMessageBox, QPushButton, QSplitter, QStackedWidget, QToolButton, QVBoxLayout, QWidget,
 )
 
-from .. import APP_NAME, paths, shell
+from .. import APP_NAME, __version__, paths, shell
 from ..i18n import set_language, tr
-from ..models import Document, SearchResponse
-from ..settings import Settings
+from ..models import Document, SavedSearch, SearchResponse
+from ..settings import Settings, VALID_THEMES
 from ..storage import Database
 from ..utils import format_date
-from . import theme
-from .widgets import EmptyState, FilterBar, PreviewPane, ResultsList, SearchBar, StatusWidget
-from .widgets.folders_dialog import SettingsDialog
-from .workers import IndexWorker, SearchBackend
+from . import icons, theme
+from .widgets import (
+    DuplicatesDialog, EmptyState, FailedFilesDialog, FilterBar, PreviewPane,
+    ResultsList, SearchBar, SettingsDialog, Sidebar, StatusWidget,
+)
+from .workers import IndexWorker, QuickWatchWorker, SearchBackend
 
 log = logging.getLogger(__name__)
 
-SEARCH_DEBOUNCE_MS = 160
+SEARCH_DEBOUNCE_MS = 120
+PREVIEW_DEBOUNCE_MS = 35
+AUTO_WATCH_INTERVAL_MS = 18_000
 
 
 class MainWindow(QMainWindow):
@@ -39,23 +43,25 @@ class MainWindow(QMainWindow):
     def __init__(self, settings: Settings) -> None:
         super().__init__()
         self.settings = settings
-        self.db = Database(paths.db_path())  # GUI-thread connection: stats + history only
+        self.db = Database(paths.db_path())  # GUI-thread connection: stats, pins, saved searches, history
 
         self._request_id = 0
         self._response: SearchResponse | None = None
         self._mode = "search"                 # or "related"
         self._related_to: Document | None = None
         self._index_worker: IndexWorker | None = None
+        self._watch_worker: QuickWatchWorker | None = None
         self._pending_preview_id: int | None = None
 
         set_language(self.settings.language)
         if self.settings.rtl or self.settings.language == "fa":
             self.set_rtl_direction(True)
 
-        self.setWindowTitle(APP_NAME)
-        self.setMinimumSize(980, 640)
+        self.setWindowTitle(f"{APP_NAME}  v{__version__}")
+        self.setMinimumSize(1040, 680)
         self.setWindowIcon(QIcon(str(paths.assets_dir() / "icon.ico")))
         self.setAcceptDrops(True)
+
         self._build_ui()
         self._start_backend()
         self._bind_shortcuts()
@@ -63,67 +69,121 @@ class MainWindow(QMainWindow):
 
         self._refresh_stats()
         self._refresh_history()
+        self._refresh_saved_searches()
         self._show_idle_state()
 
         if self.settings.roots and self.settings.update_on_launch:
-            QTimer.singleShot(500, lambda: self.start_indexing("update"))
+            QTimer.singleShot(450, lambda: self.start_indexing("update"))
+
+        self._watch_timer = QTimer(self)
+        self._watch_timer.setInterval(AUTO_WATCH_INTERVAL_MS)
+        self._watch_timer.timeout.connect(self._run_auto_watch)
+        if self.settings.auto_watch:
+            self._watch_timer.start()
 
     # -- construction --------------------------------------------------------
 
     def _build_ui(self) -> None:
         central = QWidget(self)
         root = QVBoxLayout(central)
-        root.setContentsMargins(20, 16, 20, 10)
-        root.setSpacing(12)
+        root.setContentsMargins(16, 12, 16, 10)
+        root.setSpacing(10)
 
-        # header
+        # Header
         header = QHBoxLayout()
         header.setSpacing(8)
+
+        self.sidebar_btn = QToolButton(central)
+        self.sidebar_btn.setProperty("icon", True)
+        self.sidebar_btn.setIconSize(QSize(16, 16))
+        self.sidebar_btn.setCheckable(True)
+        self.sidebar_btn.setChecked(self.settings.show_sidebar)
+        self.sidebar_btn.setToolTip(tr("toggle_sidebar_tooltip"))
+        self.sidebar_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.sidebar_btn.toggled.connect(self._toggle_sidebar)
+
+        self.brand_icon = QLabel(central)
+        self.brand_icon.setFixedSize(22, 22)
+
         brand = QLabel(APP_NAME, central)
         brand.setProperty("role", "brand")
         self.tagline = QLabel(tr("app_tagline"), central)
         self.tagline.setProperty("role", "muted")
+
+        header.addWidget(self.sidebar_btn)
+        header.addSpacing(2)
+        header.addWidget(self.brand_icon)
         header.addWidget(brand)
         header.addSpacing(4)
         header.addWidget(self.tagline)
         header.addStretch(1)
 
         self.folders_button = QPushButton(tr("folders_btn"), central)
+        self.folders_button.setIconSize(QSize(15, 15))
         self.folders_button.clicked.connect(self.open_folders_dialog)
+
         self.update_button = QPushButton(tr("update_index_btn"), central)
+        self.update_button.setIconSize(QSize(15, 15))
         self.update_button.setToolTip(tr("update_index_tooltip"))
         self.update_button.clicked.connect(lambda: self.start_indexing("update"))
+
         self.rebuild_button = QPushButton(tr("rebuild_btn"), central)
+        self.rebuild_button.setIconSize(QSize(15, 15))
         self.rebuild_button.setToolTip(tr("rebuild_tooltip"))
         self.rebuild_button.clicked.connect(self.confirm_rebuild)
+
         self.settings_button = QPushButton(tr("settings_btn"), central)
+        self.settings_button.setIconSize(QSize(15, 15))
         self.settings_button.setToolTip(tr("settings_tooltip"))
         self.settings_button.clicked.connect(lambda: self.open_settings_dialog(0))
+
         self.shortcuts_button = QToolButton(central)
-        self.shortcuts_button.setText("?")
         self.shortcuts_button.setProperty("icon", True)
+        self.shortcuts_button.setIconSize(QSize(15, 15))
         self.shortcuts_button.setToolTip(tr("shortcuts_tooltip"))
         self.shortcuts_button.clicked.connect(self.show_shortcuts_dialog)
+
         self.theme_button = QToolButton(central)
         self.theme_button.setProperty("icon", True)
+        self.theme_button.setIconSize(QSize(15, 15))
         self.theme_button.setToolTip(tr("theme_toggle_tooltip"))
         self.theme_button.clicked.connect(self.toggle_theme)
-        for b in (self.folders_button, self.update_button, self.rebuild_button, self.settings_button, self.shortcuts_button, self.theme_button):
+
+        for b in (
+            self.folders_button, self.update_button, self.rebuild_button,
+            self.settings_button, self.shortcuts_button, self.theme_button,
+        ):
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             header.addWidget(b)
-        self._update_theme_button()
 
-        # search + filters
+        # Search bar + Filter bar
         self.search_bar = SearchBar(central)
+        self.search_bar.fuzzy_btn.setChecked(self.settings.fuzzy_search)
         self.search_bar.text_changed.connect(self._on_text_changed)
         self.search_bar.submitted.connect(self._on_submitted)
         self.search_bar.move_down.connect(lambda: self.results.focus_first())
         self.search_bar.clear_history.connect(self._clear_history)
+        self.search_bar.modes_changed.connect(self._on_search_modes_changed)
+        self.search_bar.save_search_requested.connect(self._prompt_save_search)
 
         self.filter_bar = FilterBar(central)
         self.filter_bar.changed.connect(self._run_search)
 
-        # results card
+        # Workspace body: Sidebar + (Results | Preview)
+        workspace = QHBoxLayout()
+        workspace.setSpacing(10)
+
+        self.sidebar = Sidebar(central)
+        self.sidebar.setVisible(self.settings.show_sidebar)
+        self.sidebar.view_selected.connect(self._on_sidebar_view)
+        self.sidebar.duplicates_requested.connect(self.open_duplicates_dialog)
+        self.sidebar.failed_requested.connect(self.open_failed_dialog)
+        self.sidebar.folder_selected.connect(self._on_sidebar_folder)
+        self.sidebar.type_selected.connect(self._on_sidebar_type)
+        self.sidebar.saved_search_selected.connect(self._apply_saved_search)
+        self.sidebar.saved_search_deleted.connect(self._delete_saved_search)
+
+        # Results card
         results_card = QFrame(central)
         results_card.setProperty("card", True)
         rc_layout = QVBoxLayout(results_card)
@@ -138,6 +198,7 @@ class MainWindow(QMainWindow):
         self.results_note.setProperty("role", "muted")
         self.export_button = QPushButton(tr("export_btn"), results_card)
         self.export_button.setProperty("flat", True)
+        self.export_button.setIconSize(QSize(14, 14))
         self.export_button.setToolTip(tr("export_tooltip"))
         self.export_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.export_button.clicked.connect(self.export_results)
@@ -156,6 +217,7 @@ class MainWindow(QMainWindow):
         self.results = ResultsList(results_card)
         self.results.activated.connect(lambda _i: self.open_current())
         self.results.similar_requested.connect(self.find_similar)
+        self.results.pin_toggled.connect(self._toggle_pin_doc)
         self.results.selectionModel().currentChanged.connect(self._on_current_changed)
 
         self.empty = EmptyState(results_card)
@@ -168,19 +230,23 @@ class MainWindow(QMainWindow):
         rc_layout.addLayout(results_header)
         rc_layout.addWidget(self.results_stack, 1)
 
-        # preview card
+        # Preview card
         self.preview = PreviewPane(central)
         self.preview.open_requested.connect(self._open_document)
         self.preview.reveal_requested.connect(lambda d: shell.reveal_file(d.path))
         self.preview.similar_requested.connect(self.find_similar)
+        self.preview.pin_toggled.connect(self._toggle_pin_doc)
 
         self.splitter = QSplitter(Qt.Orientation.Horizontal, central)
         self.splitter.addWidget(results_card)
         self.splitter.addWidget(self.preview)
         self.splitter.setStretchFactor(0, 5)
-        self.splitter.setStretchFactor(1, 4)
+        self.splitter.setStretchFactor(1, 5)
         self.splitter.setChildrenCollapsible(False)
-        self.splitter.setSizes([560, 460])
+        self.splitter.setSizes([520, 520])
+
+        workspace.addWidget(self.sidebar)
+        workspace.addWidget(self.splitter, 1)
 
         self.status = StatusWidget(central)
         self.status.cancel_requested.connect(self.cancel_indexing)
@@ -188,7 +254,7 @@ class MainWindow(QMainWindow):
         root.addLayout(header)
         root.addWidget(self.search_bar)
         root.addWidget(self.filter_bar)
-        root.addWidget(self.splitter, 1)
+        root.addLayout(workspace, 1)
         root.addWidget(self.status)
         self.setCentralWidget(central)
 
@@ -196,6 +262,26 @@ class MainWindow(QMainWindow):
         self._debounce.setSingleShot(True)
         self._debounce.setInterval(SEARCH_DEBOUNCE_MS)
         self._debounce.timeout.connect(self._run_search)
+
+        self._preview_debounce = QTimer(self)
+        self._preview_debounce.setSingleShot(True)
+        self._preview_debounce.setInterval(PREVIEW_DEBOUNCE_MS)
+        self._preview_debounce.timeout.connect(self._dispatch_preview)
+
+        self._refresh_header_icons()
+
+    def _refresh_header_icons(self) -> None:
+        pal = theme.current()
+        self.brand_icon.setPixmap(icons.pixmap("logo", pal.accent, 21))
+        self.sidebar_btn.setIcon(icons.icon("sidebar", pal.text, 16))
+        self.folders_button.setIcon(icons.icon("folder", pal.text, 15))
+        self.update_button.setIcon(icons.icon("refresh", pal.accent, 15))
+        self.rebuild_button.setIcon(icons.icon("rebuild", pal.text_muted, 15))
+        self.settings_button.setIcon(icons.icon("settings", pal.text, 15))
+        self.shortcuts_button.setIcon(icons.icon("help", pal.text_muted, 15))
+        self.export_button.setIcon(icons.icon("export", pal.accent, 14))
+        is_dark_family = self.settings.theme in ("dark", "nord")
+        self.theme_button.setIcon(icons.icon("sun" if is_dark_family else "moon", pal.text, 15))
 
     def _start_backend(self) -> None:
         self._search_thread = QThread(self)
@@ -215,6 +301,7 @@ class MainWindow(QMainWindow):
     def _bind_shortcuts(self) -> None:
         for keys in ("Ctrl+L", "Ctrl+K", "Ctrl+F"):
             QShortcut(QKeySequence(keys), self, activated=self.search_bar.focus)
+        QShortcut(QKeySequence("Ctrl+B"), self, activated=lambda: self.sidebar_btn.toggle())
         QShortcut(QKeySequence("Ctrl+O"), self, activated=self.open_current)
         QShortcut(QKeySequence("Ctrl+Shift+O"), self, activated=self.reveal_current)
         QShortcut(QKeySequence("F5"), self, activated=lambda: self.start_indexing("update"))
@@ -224,6 +311,79 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("F1"), self, activated=self.show_shortcuts_dialog)
         QShortcut(QKeySequence("Ctrl+E"), self, activated=self.export_results)
         QShortcut(QKeySequence("Escape"), self, activated=self._on_escape)
+
+    # -- sidebar & quick views -----------------------------------------------
+
+    def _toggle_sidebar(self, visible: bool) -> None:
+        self.settings.show_sidebar = visible
+        self.sidebar.setVisible(visible)
+
+    def _on_sidebar_view(self, view: str) -> None:
+        if view == "all":
+            self.filter_bar.reset()
+        elif view == "pinned":
+            self.filter_bar.set_modified_seconds(None)
+            self.filter_bar.set_pinned_only(True)
+        elif view == "recent":
+            self.filter_bar.set_pinned_only(False)
+            self.filter_bar.set_modified_seconds(86400)
+
+    def _on_sidebar_folder(self, root: object) -> None:
+        self.sidebar.select_all_view()
+        self.filter_bar.set_pinned_only(False)
+        self.filter_bar.set_root_filter(root if isinstance(root, str) else None)
+
+    def _on_sidebar_type(self, extensions: object) -> None:
+        self.sidebar.select_all_view()
+        self.filter_bar.set_pinned_only(False)
+        self.filter_bar.set_type_filter(extensions if isinstance(extensions, tuple) else None)
+
+    def _prompt_save_search(self) -> None:
+        query = self.search_bar.text().strip()
+        if not query and not self.filter_bar.is_active():
+            return
+        name, ok = QInputDialog.getText(
+            self,
+            tr("save_search_title"),
+            tr("save_search_prompt"),
+            text=query or "Filtered view",
+        )
+        if ok and name.strip():
+            self.db.save_search(name.strip(), query, self.filter_bar.serialize_state())
+            self._refresh_saved_searches()
+
+    def _apply_saved_search(self, saved: SavedSearch) -> None:
+        self.search_bar.field.blockSignals(True)
+        self.search_bar.set_text(saved.query)
+        self.search_bar.field.blockSignals(False)
+        self.filter_bar.restore_state(saved.filters_json)
+
+    def _delete_saved_search(self, search_id: int) -> None:
+        self.db.delete_saved_search(search_id)
+        self._refresh_saved_searches()
+
+    def _refresh_saved_searches(self) -> None:
+        self.sidebar.set_saved_searches(self.db.list_saved_searches())
+
+    def _toggle_pin_doc(self, doc: Document) -> None:
+        new_state = self.db.toggle_pin(doc.id)
+        doc.pinned = new_state
+        self.results.model_.update_doc_pin(doc.id, new_state)
+        self.preview.update_pin_state(doc.id, new_state)
+        self._refresh_stats()
+
+    def open_duplicates_dialog(self) -> None:
+        dlg = DuplicatesDialog(self.db, self)
+        dlg.exec()
+        if dlg.deleted_any:
+            self._index_changed.emit()
+            self._refresh_stats()
+            if self._response is not None:
+                self._run_search()
+
+    def open_failed_dialog(self) -> None:
+        dlg = FailedFilesDialog(self.db, self)
+        dlg.exec()
 
     # -- drag and drop -------------------------------------------------------
 
@@ -266,6 +426,13 @@ class MainWindow(QMainWindow):
             self.back_button.setVisible(False)
         self._debounce.start()
 
+    def _on_search_modes_changed(self) -> None:
+        fuzzy = self.search_bar.fuzzy_enabled()
+        if fuzzy != self.settings.fuzzy_search:
+            self.settings.fuzzy_search = fuzzy
+            self._fuzzy_changed.emit(fuzzy)
+        self._run_search()
+
     def _on_submitted(self, text: str) -> None:
         self._debounce.stop()
         self._remember(text)
@@ -282,6 +449,10 @@ class MainWindow(QMainWindow):
             return
         text = self.search_bar.text().strip()
         filters = self.filter_bar.filters(limit=self.settings.results_limit)
+        filters.case_sensitive = self.search_bar.case_sensitive()
+        filters.whole_word = self.search_bar.whole_word()
+        filters.regex_mode = self.search_bar.regex_mode()
+
         if not text and not filters.is_active():
             self._response = None
             self.results.set_results([])
@@ -305,7 +476,7 @@ class MainWindow(QMainWindow):
         elif self._mode == "related":
             name = self._related_to.name if self._related_to else response.query
             self.results_label.setText(tr("similar_files"))
-            self.results_note.setText(f"to {name}  ·  {len(response.results)} found  ·  {response.elapsed_ms:.0f} ms")
+            self.results_note.setText(f"to {name}  ·  {len(response.results)} found  ·  {response.elapsed_ms:.1f} ms")
         else:
             self.results_label.setText(tr("results"))
             self.results_note.setText(self._describe(response))
@@ -324,7 +495,7 @@ class MainWindow(QMainWindow):
         else:
             plural = "" if r.total == 1 else "es"
             text = tr("matches_count", total=f"{r.total:,}", plural=plural)
-        text += f"  ·  {r.elapsed_ms:.0f} ms"
+        text += f"  ·  {r.elapsed_ms:.1f} ms"
         if r.fuzzy_terms:
             hints = ", ".join(f"{k} → {'/'.join(v)}" for k, v in list(r.fuzzy_terms.items())[:3])
             text += f"  ·  {tr('also_tried', hints=hints)}"
@@ -354,15 +525,22 @@ class MainWindow(QMainWindow):
         item = self.results.model_.result_at(current.row()) if current.isValid() else None
         if item is None:
             self._pending_preview_id = None
+            self._preview_debounce.stop()
             self.preview.clear()
             return
         self._pending_preview_id = item.doc.id
-        self._preview_request.emit(item.doc.id)
+        self._preview_debounce.start()
+
+    def _dispatch_preview(self) -> None:
+        if self._pending_preview_id is not None:
+            self._preview_request.emit(self._pending_preview_id)
 
     def _on_preview(self, doc_id: int, doc: Document | None, body: str) -> None:
         if doc is None or doc_id != self._pending_preview_id:
             return
         patterns = self._response.highlight if self._response else []
+        term_specs = self._response.highlight_terms if self._response else []
+        case_sensitive = self._response.case_sensitive if self._response else False
         file_hits = folder_hits = total_hits = 0
         if self._response is not None:
             total_hits = self._response.total_hits
@@ -371,7 +549,10 @@ class MainWindow(QMainWindow):
                 if result.doc.id == doc_id:
                     file_hits = result.hits
                     break
-        self.preview.show_document(doc, body, patterns, file_hits, folder_hits, total_hits)
+        self.preview.show_document(
+            doc, body, patterns, file_hits, folder_hits, total_hits,
+            term_specs=term_specs, case_sensitive=case_sensitive,
+        )
 
     # -- opening files -------------------------------------------------------
 
@@ -402,13 +583,14 @@ class MainWindow(QMainWindow):
             return
         path_str, selected_filter = QFileDialog.getSaveFileName(
             self, tr("export_dialog_title"), "docsift_results.csv",
-            "CSV (*.csv);;JSON (*.json)",
+            "CSV (*.csv);;JSON (*.json);;Markdown (*.md)",
         )
         if not path_str:
             return
         out_path = Path(path_str)
         try:
-            if out_path.suffix.lower() == ".json" or "JSON" in selected_filter:
+            ext = out_path.suffix.lower()
+            if ext == ".json" or "JSON" in selected_filter:
                 data = [
                     {
                         "name": r.doc.name,
@@ -424,6 +606,12 @@ class MainWindow(QMainWindow):
                     for r in self._response.results
                 ]
                 out_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+            elif ext == ".md" or "Markdown" in selected_filter:
+                lines = [f"# Docsift Results — `{self._response.query}`\n"]
+                for r in self._response.results:
+                    snip = r.snippet.replace("\x01", "**").replace("\x02", "**")
+                    lines.append(f"- **{r.doc.name}** (`{r.doc.path}`) — {r.hits} hits\n  > {snip}\n")
+                out_path.write_text("\n".join(lines), encoding="utf-8")
             else:
                 with out_path.open("w", newline="", encoding="utf-8-sig") as f:
                     writer = csv.writer(f)
@@ -441,7 +629,7 @@ class MainWindow(QMainWindow):
     def show_shortcuts_dialog(self) -> None:
         dlg = QDialog(self)
         dlg.setWindowTitle(tr("shortcuts_dialog_title"))
-        dlg.resize(480, 420)
+        dlg.resize(480, 440)
         vbox = QVBoxLayout(dlg)
         vbox.setContentsMargins(20, 20, 20, 20)
         vbox.setSpacing(14)
@@ -452,11 +640,10 @@ class MainWindow(QMainWindow):
 
         shortcuts = [
             ("Ctrl+K / Ctrl+F / Ctrl+L", tr("shortcut_search")),
-            ("Enter", tr("shortcut_open")),
-            ("Shift+Enter", tr("shortcut_reveal")),
+            ("Ctrl+B", tr("shortcut_sidebar")),
+            ("Enter / Ctrl+O", tr("shortcut_open")),
+            ("Shift+Enter / Ctrl+Shift+O", tr("shortcut_reveal")),
             ("Ctrl+C", tr("shortcut_copy_path")),
-            ("Ctrl+O", tr("shortcut_open")),
-            ("Ctrl+Shift+O", tr("shortcut_reveal")),
             ("F3 / Shift+F3", tr("shortcut_matches")),
             ("Ctrl++ / Ctrl+-", tr("shortcut_zoom")),
             ("F5", tr("shortcut_update")),
@@ -488,7 +675,7 @@ class MainWindow(QMainWindow):
             return
         try:
             self.db.add_history(text, keep=self.settings.history_limit)
-        except Exception as exc:  # a busy DB shouldn't interrupt the user
+        except Exception as exc:
             log.debug("history write skipped: %s", exc)
         self._refresh_history()
 
@@ -499,7 +686,24 @@ class MainWindow(QMainWindow):
         self.db.clear_history()
         self._refresh_history()
 
-    # -- indexing ------------------------------------------------------------
+    # -- indexing & auto-watch -----------------------------------------------
+
+    def _run_auto_watch(self) -> None:
+        if not self.settings.auto_watch or not self.settings.roots:
+            return
+        if self._index_worker is not None and self._index_worker.isRunning():
+            return
+        if self._watch_worker is not None and self._watch_worker.isRunning():
+            return
+        self._watch_worker = QuickWatchWorker(paths.db_path(), self.settings, parent=self)
+        self._watch_worker.changes_detected.connect(lambda: self.start_indexing("update"))
+        self._watch_worker.finished.connect(self._on_watch_finished)
+        self._watch_worker.start()
+
+    def _on_watch_finished(self) -> None:
+        w, self._watch_worker = self._watch_worker, None
+        if w is not None:
+            w.deleteLater()
 
     def start_indexing(self, mode: str) -> None:
         if self._index_worker is not None and self._index_worker.isRunning():
@@ -558,6 +762,7 @@ class MainWindow(QMainWindow):
     def _refresh_stats(self) -> None:
         self._stats = self.db.stats()
         self.status.set_stats(self._stats)
+        self.sidebar.update_stats(self._stats)
         roots = list(dict.fromkeys(self.settings.roots + self._stats.roots))
         self.filter_bar.set_roots(roots)
 
@@ -572,7 +777,15 @@ class MainWindow(QMainWindow):
         dialog.apply_to(self.settings)
         self.settings.save()
         if self.settings.fuzzy_search != before_fuzzy:
+            self.search_bar.fuzzy_btn.setChecked(self.settings.fuzzy_search)
             self._fuzzy_changed.emit(self.settings.fuzzy_search)
+        if self.settings.auto_watch:
+            if not self._watch_timer.isActive():
+                self._watch_timer.start()
+        else:
+            self._watch_timer.stop()
+        if dialog.theme_changed:
+            self._apply_theme_name(self.settings.theme)
         if dialog.language_changed:
             self.apply_language()
         self._refresh_stats()
@@ -590,7 +803,6 @@ class MainWindow(QMainWindow):
         self.retranslate_ui()
 
     def set_rtl_direction(self, enabled: bool) -> None:
-        """Set right-to-left text direction for Persian/Arabic UI elements."""
         direction = Qt.LayoutDirection.RightToLeft if enabled else Qt.LayoutDirection.LeftToRight
         self.setLayoutDirection(direction)
         app = QApplication.instance()
@@ -611,6 +823,7 @@ class MainWindow(QMainWindow):
         self.settings_button.setToolTip(tr("settings_tooltip"))
         self.shortcuts_button.setToolTip(tr("shortcuts_tooltip"))
         self.theme_button.setToolTip(tr("theme_toggle_tooltip"))
+        self.sidebar_btn.setToolTip(tr("toggle_sidebar_tooltip"))
         self.export_button.setText(tr("export_btn"))
         self.export_button.setToolTip(tr("export_tooltip"))
         self.back_button.setText(tr("back_to_search"))
@@ -618,6 +831,7 @@ class MainWindow(QMainWindow):
 
         self.search_bar.retranslate_ui()
         self.filter_bar.retranslate_ui()
+        self.sidebar.retranslate_ui()
         self.preview.retranslate_ui()
         self.status.retranslate_ui()
 
@@ -677,18 +891,22 @@ class MainWindow(QMainWindow):
 
     # -- theme ---------------------------------------------------------------
 
-    def toggle_theme(self) -> None:
-        self.settings.theme = "light" if self.settings.theme == "dark" else "dark"
-        theme.switch(QApplication.instance(), self.settings.theme)
+    def _apply_theme_name(self, name: str) -> None:
+        self.settings.theme = name
+        theme.switch(QApplication.instance(), name)
         if self.settings.rtl or self.settings.language == "fa":
             self.set_rtl_direction(True)
-        self._update_theme_button()
+        self._refresh_header_icons()
+        self.search_bar.refresh_theme()
+        self.sidebar.refresh_theme()
         self.results.viewport().update()
         self.preview.refresh_theme()
-        self.settings.save()
 
-    def _update_theme_button(self) -> None:
-        self.theme_button.setText("☀" if self.settings.theme == "dark" else "☾")
+    def toggle_theme(self) -> None:
+        idx = VALID_THEMES.index(self.settings.theme) if self.settings.theme in VALID_THEMES else 0
+        next_theme = VALID_THEMES[(idx + 1) % len(VALID_THEMES)]
+        self._apply_theme_name(next_theme)
+        self.settings.save()
 
     # -- window state --------------------------------------------------------
 
@@ -699,11 +917,14 @@ class MainWindow(QMainWindow):
             except (ValueError, TypeError):
                 pass
         else:
-            self.resize(1240, 800)
+            self.resize(1320, 840)
         if len(self.settings.splitter_sizes) == 2:
             self.splitter.setSizes(self.settings.splitter_sizes)
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        self._watch_timer.stop()
+        if self._watch_worker is not None and self._watch_worker.isRunning():
+            self._watch_worker.wait(1000)
         if self._index_worker is not None and self._index_worker.isRunning():
             self._index_worker.request_stop()
             self._index_worker.wait(5000)

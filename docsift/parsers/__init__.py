@@ -32,28 +32,28 @@ FILE_TYPES: tuple[FileType, ...] = (
     )),
 )
 
+TEXT_NATIVE_EXTENSIONS: frozenset[str] = frozenset({
+    ".txt", ".text", ".rtf", ".log", ".md", ".markdown",
+    ".csv", ".tsv", ".py", ".js", ".jsx", ".ts", ".tsx",
+    ".html", ".htm", ".css", ".sql", ".sh", ".bat", ".ps1",
+    ".json", ".yaml", ".yml", ".toml", ".xml", ".ini", ".cfg", ".env", ".tex",
+})
+
 _REGISTRY: dict[str, ParseFunc] = {
-    # Plain text
     ".txt": plaintext.parse,
     ".text": plaintext.parse,
     ".rtf": code_and_data.parse,
     ".log": code_and_data.parse,
-    # Markdown
     ".md": markdown.parse,
     ".markdown": markdown.parse,
-    # PDF
     ".pdf": pdf.parse,
-    # Word & OpenDocument & EPUB
     ".docx": word.parse,
     ".odt": office.parse_odt,
     ".epub": office.parse_epub,
-    # Spreadsheets
     ".xlsx": office.parse_xlsx,
     ".csv": code_and_data.parse,
     ".tsv": code_and_data.parse,
-    # Presentations
     ".pptx": office.parse_pptx,
-    # Code & Scripts
     ".py": code_and_data.parse,
     ".js": code_and_data.parse,
     ".jsx": code_and_data.parse,
@@ -66,7 +66,6 @@ _REGISTRY: dict[str, ParseFunc] = {
     ".sh": code_and_data.parse,
     ".bat": code_and_data.parse,
     ".ps1": code_and_data.parse,
-    # Structured Data & Config
     ".json": code_and_data.parse,
     ".yaml": code_and_data.parse,
     ".yml": code_and_data.parse,
@@ -95,6 +94,6 @@ def parse_file(path: Path, max_chars: int) -> ParsedDocument:
 
 
 __all__ = [
-    "FILE_TYPES", "FileType", "ParseError", "ParseFunc",
+    "FILE_TYPES", "FileType", "ParseError", "ParseFunc", "TEXT_NATIVE_EXTENSIONS",
     "parse_file", "parser_for", "supported_extensions",
 ]

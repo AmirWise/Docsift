@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import time
 from pathlib import Path
 
@@ -37,6 +38,7 @@ def _size_options() -> list[tuple[str, str, int | None, int | None]]:
 def _sort_options() -> list[tuple[str, str, SortOrder]]:
     return [
         ("relevance", tr("relevance"), SortOrder.RELEVANCE),
+        ("most_hits", tr("most_hits"), SortOrder.HITS),
         ("last_modified", tr("last_modified"), SortOrder.MODIFIED),
         ("name", tr("name"), SortOrder.NAME),
         ("size", tr("size"), SortOrder.SIZE),
@@ -61,7 +63,7 @@ class FilterBar(QWidget):
         super().__init__(parent)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(2, 0, 2, 0)
-        layout.setSpacing(8)
+        layout.setSpacing(6)
 
         self._chips: list[tuple[QToolButton, tuple[str, ...]]] = []
         self._chip_types: list[tuple[QToolButton, object]] = []
@@ -78,7 +80,7 @@ class FilterBar(QWidget):
             self._chips.append((chip, file_type.extensions))
             self._chip_types.append((chip, file_type))
 
-        layout.addSpacing(6)
+        layout.addSpacing(4)
 
         self.folder_label = QLabel(tr("folder"), self)
         self.folder_label.setProperty("role", "muted")
@@ -128,6 +130,8 @@ class FilterBar(QWidget):
             self.sort.addItem(label, order)
         layout.addWidget(self.sort)
 
+        self._pinned_only = False
+
         for combo in (self.folder, self.modified, self.size, self.sort):
             combo.currentIndexChanged.connect(self._emit)
 
@@ -142,42 +146,23 @@ class FilterBar(QWidget):
         self.sort_label.setText(tr("sort_by"))
         self.reset_button.setText(tr("reset_filters"))
 
-        # Folder combo item 0
         if self.folder.count() > 0:
             self.folder.setItemText(0, tr("all_folders"))
 
-        # Modified combo
-        current_mod_data = self.modified.currentData()
-        self.modified.blockSignals(True)
-        self.modified.clear()
-        for _key, label, seconds in _modified_options():
-            self.modified.addItem(label, seconds)
-        idx = self.modified.findData(current_mod_data)
-        if idx >= 0:
-            self.modified.setCurrentIndex(idx)
-        self.modified.blockSignals(False)
-
-        # Size combo
-        current_size_data = self.size.currentData()
-        self.size.blockSignals(True)
-        self.size.clear()
-        for _key, label, lo, hi in _size_options():
-            self.size.addItem(label, (lo, hi))
-        idx = self.size.findData(current_size_data)
-        if idx >= 0:
-            self.size.setCurrentIndex(idx)
-        self.size.blockSignals(False)
-
-        # Sort combo
-        current_sort_data = self.sort.currentData()
-        self.sort.blockSignals(True)
-        self.sort.clear()
-        for _key, label, order in _sort_options():
-            self.sort.addItem(label, order)
-        idx = self.sort.findData(current_sort_data)
-        if idx >= 0:
-            self.sort.setCurrentIndex(idx)
-        self.sort.blockSignals(False)
+        for combo, options_fn in (
+            (self.modified, lambda: [(lbl, sec) for _, lbl, sec in _modified_options()]),
+            (self.size, lambda: [(lbl, (lo, hi)) for _, lbl, lo, hi in _size_options()]),
+            (self.sort, lambda: [(lbl, order) for _, lbl, order in _sort_options()]),
+        ):
+            cur = combo.currentData()
+            combo.blockSignals(True)
+            combo.clear()
+            for lbl, data in options_fn():
+                combo.addItem(lbl, data)
+            idx = combo.findData(cur)
+            if idx >= 0:
+                combo.setCurrentIndex(idx)
+            combo.blockSignals(False)
 
     # -- api -----------------------------------------------------------------
 
@@ -193,6 +178,34 @@ class FilterBar(QWidget):
         self.folder.setCurrentIndex(idx if idx >= 0 else 0)
         self.folder.blockSignals(False)
 
+    def set_root_filter(self, root: str | None) -> None:
+        self.folder.blockSignals(True)
+        if root is None:
+            self.folder.setCurrentIndex(0)
+        else:
+            idx = self.folder.findData(root)
+            self.folder.setCurrentIndex(idx if idx >= 0 else 0)
+        self.folder.blockSignals(False)
+        self._emit()
+
+    def set_type_filter(self, extensions: tuple[str, ...] | None) -> None:
+        for chip, exts in self._chips:
+            chip.blockSignals(True)
+            chip.setChecked(extensions is not None and exts == extensions)
+            chip.blockSignals(False)
+        self._emit()
+
+    def set_modified_seconds(self, seconds: int | None) -> None:
+        self.modified.blockSignals(True)
+        idx = self.modified.findData(seconds)
+        self.modified.setCurrentIndex(idx if idx >= 0 else 0)
+        self.modified.blockSignals(False)
+        self._emit()
+
+    def set_pinned_only(self, pinned: bool) -> None:
+        self._pinned_only = pinned
+        self._emit()
+
     def filters(self, limit: int) -> SearchFilters:
         exts = {e for chip, extensions in self._chips if chip.isChecked() for e in extensions}
         seconds = self.modified.currentData()
@@ -205,7 +218,40 @@ class FilterBar(QWidget):
             max_size=hi,
             sort=self.sort.currentData() or SortOrder.RELEVANCE,
             limit=limit,
+            pinned_only=self._pinned_only,
         )
+
+    def serialize_state(self) -> str:
+        return json.dumps({
+            "chips": [i for i, (chip, _) in enumerate(self._chips) if chip.isChecked()],
+            "root": self.folder.currentData(),
+            "modified": self.modified.currentData(),
+            "size": self.size.currentIndex(),
+            "sort": self.sort.currentIndex(),
+            "pinned": self._pinned_only,
+        })
+
+    def restore_state(self, state_json: str) -> None:
+        try:
+            data = json.loads(state_json or "{}")
+        except ValueError:
+            return
+        widgets = [self.folder, self.modified, self.size, self.sort] + [c for c, _ in self._chips]
+        for w in widgets:
+            w.blockSignals(True)
+        chips_idx = set(data.get("chips", []))
+        for i, (chip, _) in enumerate(self._chips):
+            chip.setChecked(i in chips_idx)
+        r_idx = self.folder.findData(data.get("root"))
+        self.folder.setCurrentIndex(r_idx if r_idx >= 0 else 0)
+        m_idx = self.modified.findData(data.get("modified"))
+        self.modified.setCurrentIndex(m_idx if m_idx >= 0 else 0)
+        self.size.setCurrentIndex(int(data.get("size", 0)))
+        self.sort.setCurrentIndex(int(data.get("sort", 0)))
+        self._pinned_only = bool(data.get("pinned", False))
+        for w in widgets:
+            w.blockSignals(False)
+        self._emit()
 
     def is_active(self) -> bool:
         return self.filters(1).is_active()
@@ -218,6 +264,7 @@ class FilterBar(QWidget):
             chip.setChecked(False)
         for combo in (self.folder, self.modified, self.size):
             combo.setCurrentIndex(0)
+        self._pinned_only = False
         for w in widgets:
             w.blockSignals(False)
         self._emit()

@@ -1,13 +1,10 @@
 """Builds and updates the index.
 
 The flow for a run:
-  1. scan configured roots
+  1. scan configured roots (parallel Rust scanner)
   2. compare (path, mtime, size) against what the DB already has
-  3. parse changed/new files in a small thread pool
+  3. parse changed/new files (parallel Rust batch parser for text/code/md + ThreadPool for PDF/Office)
   4. write them in batches, remove entries for files that are gone
-
-Parsing is I/O plus pure-Python CPU work (pypdf), so a handful of threads is
-about the sweet spot; more mostly adds GIL contention.
 """
 from __future__ import annotations
 
@@ -18,8 +15,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable
 
+from .._native import CORE
 from ..models import FileEntry, IndexProgress, IndexRunSummary, ParsedDocument
-from ..parsers import ParseError, parse_file, supported_extensions
+from ..parsers import TEXT_NATIVE_EXTENSIONS, ParseError, parse_file, supported_extensions
 from ..settings import Settings
 from ..storage import Database
 from ..utils import chunked, prune_nested, word_count
@@ -77,28 +75,77 @@ class Indexer:
             total = len(pending)
             report(IndexProgress("indexing", 0, total))
             done = 0
-            workers = self.settings.worker_threads or min(4, os.cpu_count() or 2)
-            batch_size = max(8, workers * 4)  # bounds how many parsed bodies sit in memory
-            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="parse") as pool:
-                for batch in chunked(pending, batch_size):
+
+            text_pending: list[FileEntry] = []
+            other_pending: list[FileEntry] = []
+            if CORE is not None:
+                for entry in pending:
+                    if entry.path.suffix.lower() in TEXT_NATIVE_EXTENSIONS:
+                        text_pending.append(entry)
+                    else:
+                        other_pending.append(entry)
+            else:
+                other_pending = pending
+
+            # 3a. Parallel Rust batch parse for text/code/markdown/html/json/csv
+            if text_pending and not should_stop():
+                for batch in chunked(text_pending, 64):
                     if should_stop():
                         summary.cancelled = True
                         break
-                    outcomes = list(pool.map(self._parse_one, batch))
+                    raw_results = CORE.parse_text_batch(
+                        [str(e.path) for e in batch],
+                        self.settings.max_text_chars,
+                    )
                     with db.transaction():
-                        for entry, parsed, error in outcomes:
-                            db.upsert_document(
-                                entry, parsed, error,
-                                word_count=word_count(parsed.text) if parsed else 0,
-                            )
-                            if error:
-                                summary.failed += 1
-                            elif str(entry.path) in known:
-                                summary.updated += 1
+                        for entry, (ok, title, text_or_err, chash, wc) in zip(batch, raw_results):
+                            if ok:
+                                parsed = ParsedDocument(
+                                    text=text_or_err,
+                                    title=title,
+                                    content_hash=chash,
+                                    word_count=wc,
+                                )
+                                db.upsert_document(
+                                    entry, parsed, None,
+                                    word_count=wc, content_hash=chash,
+                                )
+                                if str(entry.path) in known:
+                                    summary.updated += 1
+                                else:
+                                    summary.added += 1
                             else:
-                                summary.added += 1
+                                db.upsert_document(entry, None, text_or_err, word_count=0)
+                                summary.failed += 1
                             done += 1
                             report(IndexProgress("indexing", done, total, entry.path.name))
+
+            # 3b. ThreadPool for PDF & Office archives (Rust XML inside)
+            if other_pending and not summary.cancelled:
+                workers = self.settings.worker_threads or min(6, os.cpu_count() or 2)
+                batch_size = max(8, workers * 4)
+                with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="parse") as pool:
+                    for batch in chunked(other_pending, batch_size):
+                        if should_stop():
+                            summary.cancelled = True
+                            break
+                        outcomes = list(pool.map(self._parse_one, batch))
+                        with db.transaction():
+                            for entry, parsed, error in outcomes:
+                                wc = (parsed.word_count or word_count(parsed.text)) if parsed else 0
+                                chash = parsed.content_hash if parsed else ""
+                                db.upsert_document(
+                                    entry, parsed, error,
+                                    word_count=wc, content_hash=chash,
+                                )
+                                if error:
+                                    summary.failed += 1
+                                elif str(entry.path) in known:
+                                    summary.updated += 1
+                                else:
+                                    summary.added += 1
+                                done += 1
+                                report(IndexProgress("indexing", done, total, entry.path.name))
 
             # 4. remove what's gone
             if stale_ids and not summary.cancelled:

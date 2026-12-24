@@ -3,6 +3,7 @@ from __future__ import annotations
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QProgressBar, QPushButton, QWidget
 
+from ..._native import CORE
 from ...i18n import tr
 from ...models import IndexProgress, IndexRunSummary, IndexStats
 from ...utils import human_size, relative_time
@@ -29,6 +30,12 @@ class StatusWidget(QWidget):
         layout.setContentsMargins(6, 0, 6, 0)
         layout.setSpacing(10)
 
+        self.engine_badge = QLabel(
+            f"⚡ {tr('rust_accelerated')}" if CORE is not None else tr("python_fallback"),
+            self,
+        )
+        self.engine_badge.setProperty("role", "badge-accent" if CORE is not None else "pill")
+
         self.stats_label = QLabel(self)
         self.stats_label.setProperty("role", "muted")
 
@@ -44,6 +51,7 @@ class StatusWidget(QWidget):
         self.cancel_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.cancel_button.clicked.connect(self.cancel_requested)
 
+        layout.addWidget(self.engine_badge)
         layout.addWidget(self.stats_label, 1)
         layout.addWidget(self.phase_label)
         layout.addWidget(self.bar)
@@ -57,6 +65,9 @@ class StatusWidget(QWidget):
         self.set_busy(False)
 
     def retranslate_ui(self) -> None:
+        self.engine_badge.setText(
+            f"⚡ {tr('rust_accelerated')}" if CORE is not None else tr("python_fallback")
+        )
         self.cancel_button.setText(tr("cancel"))
         if self._last_stats is not None:
             self.set_stats(self._last_stats)
@@ -71,6 +82,8 @@ class StatusWidget(QWidget):
             text = tr("index_empty")
         else:
             parts = [tr("files_count", count=f"{stats.documents:,}"), human_size(stats.total_bytes)]
+            if stats.db_bytes:
+                parts.append(f"DB {human_size(stats.db_bytes)}")
             if stats.by_ext:
                 top = ", ".join(f"{n:,} {ext.lstrip('.')}" for ext, n in list(stats.by_ext.items())[:4])
                 parts.append(top)
@@ -87,7 +100,7 @@ class StatusWidget(QWidget):
         self.set_busy(p.phase != "done")
         label = _phase_label(p.phase)
         if p.phase == "scanning":
-            self.phase_label.setText(f"{label}… {p.done:,} {tr('files_count', count='').strip()}" if p.done else f"{label}…")
+            self.phase_label.setText(f"{label}… {p.done:,}" if p.done else f"{label}…")
             self.bar.setRange(0, 0)
         elif p.total:
             self.phase_label.setText(f"{label} {p.done:,} / {p.total:,}")

@@ -1,0 +1,115 @@
+# -*- mode: python ; coding: utf-8 -*-
+"""Lean PyInstaller spec for Docsift: bundles only QtCore/QtGui/QtWidgets/QtSvg + Rust docsift_core.dll."""
+
+datas = [
+    ('fonts', 'fonts'),
+    ('assets', 'assets'),
+    ('docsift/docsift_core.dll', 'docsift'),
+]
+binaries = []
+hiddenimports = [
+    'docsift._native',
+    'docsift.indexing',
+    'docsift.parsers',
+    'docsift.search',
+    'docsift.storage',
+    'docsift.ui',
+    'docsift.ui.icons',
+    'PySide6.QtCore',
+    'PySide6.QtGui',
+    'PySide6.QtWidgets',
+    'PySide6.QtSvg',
+    'shiboken6',
+]
+
+excludes = [
+    # Heavy unused PySide6 modules
+    'PySide6.QtWebEngineCore', 'PySide6.QtWebEngineWidgets', 'PySide6.QtWebEngineQuick',
+    'PySide6.QtQml', 'PySide6.QtQuick', 'PySide6.QtQuickWidgets', 'PySide6.QtQuickControls2',
+    'PySide6.QtQuick3D', 'PySide6.Qt3DCore', 'PySide6.Qt3DRender', 'PySide6.Qt3DInput',
+    'PySide6.Qt3DLogic', 'PySide6.Qt3DExtras', 'PySide6.Qt3DAnimation',
+    'PySide6.QtMultimedia', 'PySide6.QtMultimediaWidgets', 'PySide6.QtSpatialAudio',
+    'PySide6.QtCharts', 'PySide6.QtGraphs', 'PySide6.QtDataVisualization',
+    'PySide6.QtPdf', 'PySide6.QtPdfWidgets',
+    'PySide6.QtNetwork', 'PySide6.QtNetworkAuth', 'PySide6.QtWebSockets', 'PySide6.QtWebChannel',
+    'PySide6.QtSql', 'PySide6.QtOpenGL', 'PySide6.QtOpenGLWidgets',
+    'PySide6.QtDesigner', 'PySide6.QtHelp', 'PySide6.QtTest', 'PySide6.QtUiTools',
+    'PySide6.QtXml', 'PySide6.QtPrintSupport', 'PySide6.QtSensors', 'PySide6.QtSerialPort',
+    'PySide6.QtBluetooth', 'PySide6.QtNfc', 'PySide6.QtPositioning', 'PySide6.QtLocation',
+    'PySide6.QtRemoteObjects', 'PySide6.QtStateMachine', 'PySide6.QtScxml',
+    'PySide6.QtTextToSpeech', 'PySide6.QtVirtualKeyboard', 'PySide6.QtConcurrent',
+    'PySide6.QtDBus', 'PySide6.QtAxContainer', 'PySide6.QtSerialBus',
+    'PyQt5', 'PyQt6',
+    # Heavy Anaconda / scientific packages not used by Docsift
+    'numpy', 'scipy', 'pandas', 'matplotlib', 'PIL', 'Pillow', 'torch', 'tensorflow',
+    'mkl', 'lxml', 'docx', 'cryptography', 'OpenSSL', 'tkinter', '_tkinter',
+    'unittest', 'pydoc', 'doctest', 'xmlrpc', 'ftplib', 'imaplib', 'poplib', 'smtplib',
+]
+
+a = Analysis(
+    ['run_docsift.py'],
+    pathex=[],
+    binaries=binaries,
+    datas=datas,
+    hiddenimports=hiddenimports,
+    hookspath=[],
+    hooksconfig={},
+    runtime_hooks=[],
+    excludes=excludes,
+    noarchive=False,
+    optimize=2,
+)
+
+# Strip unused Qt6 binaries, QML/translations, and software GL bloat if pulled indirectly.
+_DROP_BINARY_FRAGMENTS = (
+    'qt6webengine', 'qt6qml', 'qt6quick', 'qt63d', 'qt6multimedia', 'qt6charts',
+    'qt6graphs', 'qt6pdf', 'qt6network', 'qt6opengl', 'qt6sql', 'qt6designer',
+    'qt6virtualkeyboard', 'qt6bluetooth', 'qt6sensors', 'qt6positioning',
+    'qt6texttospeech', 'qt6remoteobjects', 'qt6scxml', 'qt6statemachine',
+    'qt6websockets', 'qt6webchannel', 'qt6xml', 'qt6printsupport', 'qt6test',
+    'opengl32sw', 'd3dcompiler', 'libegl', 'libglesv2', 'mkl_', 'libiomp',
+    'tbb', 'icudt', 'icuin', 'icuuc', 'qwebp', 'qtiff', 'qgif', 'qwbmp',
+    'qtvirtualkeyboard', 'qtwebengine', 'sqldrivers', 'qmltooling', 'networkinformation',
+    'tls', 'multimedia', 'iconengines',
+)
+
+def _keep_entry(dest: str) -> bool:
+    low = dest.lower().replace('\\', '/')
+    if any(frag in low for frag in _DROP_BINARY_FRAGMENTS):
+        return False
+    if '/translations/' in low and not (low.endswith('qt_en.qm') or low.endswith('qtbase_en.qm') or low.endswith('qt_fa.qm')):
+        return False
+    return True
+
+a.binaries = [x for x in a.binaries if _keep_entry(x[0])]
+a.datas = [x for x in a.datas if _keep_entry(x[0])]
+
+pyz = PYZ(a.pure)
+
+exe = EXE(
+    pyz,
+    a.scripts,
+    [],
+    exclude_binaries=True,
+    name='Docsift',
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=True,
+    console=False,
+    disable_windowed_traceback=False,
+    argv_emulation=False,
+    target_arch=None,
+    codesign_identity=None,
+    entitlements_file=None,
+    icon=['assets\\icon.ico'],
+)
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.datas,
+    strip=False,
+    upx=True,
+    upx_exclude=[],
+    name='Docsift',
+)

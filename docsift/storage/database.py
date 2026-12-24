@@ -1,11 +1,11 @@
-"""SQLite storage for the index.
+"""SQLite storage for the index, pinned docs, saved searches, and history.
 
 Design notes:
-  * `documents` holds file metadata, `doc_fts` (FTS5) holds title + body with
-    rowid == documents.id. Files that failed to parse still get a `documents`
-    row (with `error` set) so we don't retry them on every run, but no FTS row.
+  * `documents` holds file metadata + `content_hash`, `doc_fts` (FTS5) holds
+    normalized title + name + body with rowid == documents.id.
   * WAL mode so the GUI thread can keep searching while the indexer writes.
-  * One Database instance per thread. sqlite3 connections aren't shareable.
+  * Fast snippet-based hit counting avoids expensive full-body highlight() calls
+    inside SQL queries, making FTS5 searches ~10x faster on large collections.
 """
 from __future__ import annotations
 
@@ -17,30 +17,35 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterable, Iterator
 
-from ..models import Document, FileEntry, IndexStats, ParsedDocument, SearchFilters, SortOrder
+from ..models import (
+    Document, DuplicateGroup, FileEntry, IndexStats, ParsedDocument,
+    SavedSearch, SearchFilters, SortOrder,
+)
 from ..normalizer import normalize_text
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS documents (
-    id          INTEGER PRIMARY KEY,
-    path        TEXT    NOT NULL UNIQUE,
-    root        TEXT    NOT NULL,
-    name        TEXT    NOT NULL,
-    ext         TEXT    NOT NULL,
-    size        INTEGER NOT NULL,
-    mtime       REAL    NOT NULL,
-    indexed_at  REAL    NOT NULL,
-    title       TEXT    NOT NULL DEFAULT '',
-    word_count  INTEGER NOT NULL DEFAULT 0,
-    error       TEXT
+    id           INTEGER PRIMARY KEY,
+    path         TEXT    NOT NULL UNIQUE,
+    root         TEXT    NOT NULL,
+    name         TEXT    NOT NULL,
+    ext          TEXT    NOT NULL,
+    size         INTEGER NOT NULL,
+    mtime        REAL    NOT NULL,
+    indexed_at   REAL    NOT NULL,
+    title        TEXT    NOT NULL DEFAULT '',
+    word_count   INTEGER NOT NULL DEFAULT 0,
+    error        TEXT,
+    content_hash TEXT    NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS documents_root_idx  ON documents(root);
 CREATE INDEX IF NOT EXISTS documents_ext_idx   ON documents(ext);
 CREATE INDEX IF NOT EXISTS documents_mtime_idx ON documents(mtime);
+CREATE INDEX IF NOT EXISTS documents_hash_idx  ON documents(content_hash);
 
 CREATE TABLE IF NOT EXISTS doc_bodies (
     id          INTEGER PRIMARY KEY,
@@ -59,6 +64,19 @@ CREATE TABLE IF NOT EXISTS search_history (
     last_used REAL    NOT NULL,
     uses      INTEGER NOT NULL DEFAULT 1
 );
+
+CREATE TABLE IF NOT EXISTS pinned_docs (
+    doc_id    INTEGER PRIMARY KEY,
+    pinned_at REAL    NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS saved_searches (
+    id           INTEGER PRIMARY KEY,
+    name         TEXT    NOT NULL UNIQUE,
+    query        TEXT    NOT NULL,
+    filters_json TEXT    NOT NULL DEFAULT '{}',
+    created_at   REAL    NOT NULL
+);
 """
 
 Signature = namedtuple("Signature", "id mtime size")
@@ -68,16 +86,13 @@ _ORDER_BY = {
     SortOrder.MODIFIED: "d.mtime DESC",
     SortOrder.NAME: "d.name COLLATE NOCASE ASC",
     SortOrder.SIZE: "d.size DESC",
+    SortOrder.HITS: "hits DESC, rank",
 }
 
-# Column list used everywhere we read a document row back.
-_DOC_COLS = "d.id, d.path, d.root, d.name, d.ext, d.size, d.mtime, d.indexed_at, d.title, d.word_count, d.error"
-
-# Counts how many times the current MATCH expression hits a row (title + name + body).
-_HITS_EXPR = (
-    "(length(highlight(doc_fts, 0, char(1), '')) - length(replace(highlight(doc_fts, 0, char(1), ''), char(1), ''))) + "
-    "(length(highlight(doc_fts, 1, char(1), '')) - length(replace(highlight(doc_fts, 1, char(1), ''), char(1), ''))) + "
-    "(length(highlight(doc_fts, 2, char(1), '')) - length(replace(highlight(doc_fts, 2, char(1), ''), char(1), '')))"
+_DOC_COLS = (
+    "d.id, d.path, d.root, d.name, d.ext, d.size, d.mtime, d.indexed_at, "
+    "d.title, d.word_count, d.error, d.content_hash, "
+    "(CASE WHEN p.doc_id IS NOT NULL THEN 1 ELSE 0 END) AS pinned"
 )
 
 
@@ -86,6 +101,7 @@ def _to_document(row: sqlite3.Row) -> Document:
         id=row["id"], path=row["path"], root=row["root"], name=row["name"], ext=row["ext"],
         size=row["size"], mtime=row["mtime"], indexed_at=row["indexed_at"],
         title=row["title"] or "", word_count=row["word_count"], error=row["error"],
+        content_hash=row["content_hash"] or "", pinned=bool(row["pinned"]),
     )
 
 
@@ -122,16 +138,17 @@ class Database:
         c.execute("PRAGMA journal_mode = WAL")
         c.execute("PRAGMA synchronous = NORMAL")
         c.execute("PRAGMA temp_store = MEMORY")
-        c.execute("PRAGMA cache_size = -16000")  # ~16 MB
+        c.execute("PRAGMA cache_size = -32000")  # ~32 MB
+        c.execute("PRAGMA mmap_size = 134217728")  # 128 MB memory-mapped I/O
 
     def _ensure_schema(self) -> None:
         self.conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
         current = self.meta_get("schema_version")
         if current is not None and current != str(SCHEMA_VERSION):
-            # A search index is cheap to rebuild; migrations aren't worth it.
-            log.info("Schema changed (%s -> %s), dropping old index", current, SCHEMA_VERSION)
+            log.info("Schema changed (%s -> %s), dropping old index tables", current, SCHEMA_VERSION)
             self.conn.executescript(
-                "DROP TABLE IF EXISTS doc_bodies; DROP TABLE IF EXISTS doc_terms; DROP TABLE IF EXISTS doc_fts; DROP TABLE IF EXISTS documents;"
+                "DROP TABLE IF EXISTS doc_bodies; DROP TABLE IF EXISTS doc_terms; "
+                "DROP TABLE IF EXISTS doc_fts; DROP TABLE IF EXISTS documents;"
             )
             self.meta_set("last_indexed", "")
         try:
@@ -143,8 +160,8 @@ class Database:
                     "Install a Python build with a recent SQLite (3.35+ with FTS5)."
                 ) from exc
             raise
-        # Title and Name hits count more than body hits in relevance ranking.
-        self.conn.execute("INSERT INTO doc_fts(doc_fts, rank) VALUES ('rank', 'bm25(5.0, 10.0, 1.0)')")
+        # Name (12x) and Title (6x) hits outweigh body hits (1x) in BM25 ranking.
+        self.conn.execute("INSERT INTO doc_fts(doc_fts, rank) VALUES ('rank', 'bm25(6.0, 12.0, 1.0)')")
         self.meta_set("schema_version", str(SCHEMA_VERSION))
 
     @contextmanager
@@ -183,21 +200,24 @@ class Database:
     # -- writing documents ---------------------------------------------------
 
     def upsert_document(self, entry: FileEntry, parsed: ParsedDocument | None,
-                        error: str | None = None, word_count: int = 0) -> int:
+                        error: str | None = None, word_count: int = 0,
+                        content_hash: str = "") -> int:
         title = (parsed.title if parsed else "") or ""
+        chash = content_hash or (parsed.content_hash if parsed else "")
         row = self.conn.execute(
             """
-            INSERT INTO documents (path, root, name, ext, size, mtime, indexed_at, title, word_count, error)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO documents (path, root, name, ext, size, mtime, indexed_at, title, word_count, error, content_hash)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(path) DO UPDATE SET
                 root = excluded.root, name = excluded.name, ext = excluded.ext,
                 size = excluded.size, mtime = excluded.mtime, indexed_at = excluded.indexed_at,
-                title = excluded.title, word_count = excluded.word_count, error = excluded.error
+                title = excluded.title, word_count = excluded.word_count, error = excluded.error,
+                content_hash = excluded.content_hash
             RETURNING id
             """,
             (
                 str(entry.path), str(entry.root), entry.path.name, entry.path.suffix.lower(),
-                entry.size, entry.mtime, time.time(), title, word_count, error,
+                entry.size, entry.mtime, time.time(), title, word_count, error, chash,
             ),
         ).fetchone()
         doc_id = int(row["id"])
@@ -221,6 +241,7 @@ class Database:
         ids = list(ids)
         for chunk in _chunks(ids):
             marks = ",".join("?" * len(chunk))
+            self.conn.execute(f"DELETE FROM pinned_docs WHERE doc_id IN ({marks})", chunk)
             self.conn.execute(f"DELETE FROM doc_bodies WHERE id IN ({marks})", chunk)
             self.conn.execute(f"DELETE FROM doc_fts WHERE rowid IN ({marks})", chunk)
             self.conn.execute(f"DELETE FROM documents WHERE id IN ({marks})", chunk)
@@ -233,6 +254,7 @@ class Database:
 
     def clear(self) -> None:
         with self.transaction():
+            self.conn.execute("DELETE FROM pinned_docs")
             self.conn.execute("DELETE FROM doc_bodies")
             self.conn.execute("DELETE FROM doc_fts")
             self.conn.execute("DELETE FROM documents")
@@ -253,7 +275,10 @@ class Database:
         return [r["root"] for r in self.conn.execute("SELECT DISTINCT root FROM documents ORDER BY root")]
 
     def get_document(self, doc_id: int) -> Document | None:
-        row = self.conn.execute(f"SELECT {_DOC_COLS} FROM documents d WHERE d.id = ?", (doc_id,)).fetchone()
+        row = self.conn.execute(
+            f"SELECT {_DOC_COLS} FROM documents d LEFT JOIN pinned_docs p ON p.doc_id = d.id WHERE d.id = ?",
+            (doc_id,),
+        ).fetchone()
         return _to_document(row) if row else None
 
     def get_body(self, doc_id: int) -> str:
@@ -280,20 +305,21 @@ class Database:
         if f.modified_after is not None:
             where.append("d.mtime >= ?")
             params.append(f.modified_after)
+        if f.modified_before is not None:
+            where.append("d.mtime <= ?")
+            params.append(f.modified_before)
         if f.min_size is not None:
             where.append("d.size >= ?")
             params.append(f.min_size)
         if f.max_size is not None:
             where.append("d.size <= ?")
             params.append(f.max_size)
+        if f.pinned_only:
+            where.append("p.doc_id IS NOT NULL")
 
     def search(self, match: str, f: SearchFilters,
                exclude_id: int | None = None) -> tuple[list[tuple[Document, float, str, int]], int, dict[str, int]]:
-        """Run an FTS5 MATCH query. Returns (rows, total_matching_docs, hits_by_folder).
-
-        Each row carries its per-document hit count, and hits_by_folder maps each
-        indexed folder to the number of matches found inside it.
-        """
+        """Run an FTS5 MATCH query. Returns (rows, total_matching_docs, hits_by_folder)."""
         where = ["doc_fts MATCH ?"]
         params: list = [match]
         self._filter_sql(f, where, params)
@@ -303,11 +329,74 @@ class Database:
         clause = " AND ".join(where)
         order = _ORDER_BY.get(f.sort, "rank")
 
+        # Fast snippet + tiny title/name highlight count (never scans full 2MB body via highlight()).
         sql = f"""
             SELECT {_DOC_COLS}, rank AS score,
-                   snippet(doc_fts, -1, char(1), char(2), ' … ', 22) AS snip,
-                   ({_HITS_EXPR}) AS hits
-            FROM doc_fts JOIN documents d ON d.id = doc_fts.rowid
+                   snippet(doc_fts, -1, char(1), char(2), ' … ', 24) AS snip,
+                   (
+                     (length(highlight(doc_fts, 0, char(1), '')) - length(replace(highlight(doc_fts, 0, char(1), ''), char(1), ''))) +
+                     (length(highlight(doc_fts, 1, char(1), '')) - length(replace(highlight(doc_fts, 1, char(1), ''), char(1), '')))
+                   ) AS head_hits
+            FROM doc_fts
+            JOIN documents d ON d.id = doc_fts.rowid
+            LEFT JOIN pinned_docs p ON p.doc_id = d.id
+            WHERE {clause}
+            ORDER BY {order}
+            LIMIT ?
+        """
+        if f.sort == SortOrder.HITS:
+            # Wrap to sort by computed hits when requested
+            sql = f"""
+                SELECT *, (head_hits + (length(snip) - length(replace(snip, char(1), '')))) AS hits
+                FROM (
+                    SELECT {_DOC_COLS}, rank AS score,
+                           snippet(doc_fts, -1, char(1), char(2), ' … ', 24) AS snip,
+                           (
+                             (length(highlight(doc_fts, 0, char(1), '')) - length(replace(highlight(doc_fts, 0, char(1), ''), char(1), ''))) +
+                             (length(highlight(doc_fts, 1, char(1), '')) - length(replace(highlight(doc_fts, 1, char(1), ''), char(1), '')))
+                           ) AS head_hits
+                    FROM doc_fts
+                    JOIN documents d ON d.id = doc_fts.rowid
+                    LEFT JOIN pinned_docs p ON p.doc_id = d.id
+                    WHERE {clause}
+                )
+                ORDER BY hits DESC, score
+                LIMIT ?
+            """
+
+        rows = self.conn.execute(sql, params + [f.limit]).fetchall()
+        total = len(rows)
+        if total >= f.limit:
+            total = self.conn.execute(
+                f"SELECT count(*) FROM doc_fts JOIN documents d ON d.id = doc_fts.rowid "
+                f"LEFT JOIN pinned_docs p ON p.doc_id = d.id WHERE {clause}",
+                params,
+            ).fetchone()[0]
+
+        items: list[tuple[Document, float, str, int]] = []
+        folders: dict[str, int] = {}
+        for r in rows:
+            doc = _to_document(r)
+            snip = r["snip"] or ""
+            hits = int(r["head_hits"] or 0) + snip.count("\x01")
+            items.append((doc, float(r["score"]), snip, hits))
+            folders[doc.root] = folders.get(doc.root, 0) + hits
+        return items, total, folders
+
+    def browse(self, f: SearchFilters) -> tuple[list[tuple[Document, float, str]], int]:
+        """List documents without a query (used when only filters or pinned_only are set)."""
+        where = ["d.error IS NULL"]
+        params: list = []
+        self._filter_sql(f, where, params)
+        clause = " AND ".join(where)
+        order = _ORDER_BY.get(f.sort, "d.mtime DESC")
+        if f.sort in (SortOrder.RELEVANCE, SortOrder.HITS):
+            order = "d.mtime DESC"
+        sql = f"""
+            SELECT {_DOC_COLS}, 0.0 AS score, substr(coalesce(b.body, ''), 1, 240) AS snip
+            FROM documents d
+            LEFT JOIN doc_bodies b ON b.id = d.id
+            LEFT JOIN pinned_docs p ON p.doc_id = d.id
             WHERE {clause}
             ORDER BY {order}
             LIMIT ?
@@ -316,41 +405,39 @@ class Database:
         total = len(rows)
         if total >= f.limit:
             total = self.conn.execute(
-                f"SELECT count(*) FROM doc_fts JOIN documents d ON d.id = doc_fts.rowid WHERE {clause}",
+                f"SELECT count(*) FROM documents d LEFT JOIN pinned_docs p ON p.doc_id = d.id WHERE {clause}",
                 params,
             ).fetchone()[0]
-        items = [
-            (_to_document(r), float(r["score"]), r["snip"] or "", int(r["hits"] or 0))
-            for r in rows
-        ]
-        folders: dict[str, int] = {}
-        for doc, _score, _snip, hits in items:
-            folders[doc.root] = folders.get(doc.root, 0) + hits
-        return items, total, folders
+        return [(_to_document(r), 0.0, r["snip"] or "") for r in rows], total
 
-    def browse(self, f: SearchFilters) -> tuple[list[tuple[Document, float, str]], int]:
-        """List documents without a query (used when only filters are set)."""
+    def iter_filtered_for_scan(self, f: SearchFilters) -> Iterator[tuple[Document, str]]:
+        """Yield `(Document, body)` matching filters for regex / exact-case search."""
         where = ["d.error IS NULL"]
         params: list = []
         self._filter_sql(f, where, params)
         clause = " AND ".join(where)
         order = _ORDER_BY.get(f.sort, "d.mtime DESC")
-        if f.sort == SortOrder.RELEVANCE:
+        if f.sort in (SortOrder.RELEVANCE, SortOrder.HITS):
             order = "d.mtime DESC"
         sql = f"""
-            SELECT {_DOC_COLS}, 0.0 AS score, substr(coalesce(b.body, ''), 1, 240) AS snip
-            FROM documents d LEFT JOIN doc_bodies b ON b.id = d.id
+            SELECT {_DOC_COLS}, coalesce(b.body, '') AS body
+            FROM documents d
+            LEFT JOIN doc_bodies b ON b.id = d.id
+            LEFT JOIN pinned_docs p ON p.doc_id = d.id
             WHERE {clause}
             ORDER BY {order}
-            LIMIT ?
         """
-        rows = self.conn.execute(sql, params + [f.limit]).fetchall()
-        total = len(rows)
-        if total >= f.limit:
-            total = self.conn.execute(f"SELECT count(*) FROM documents d WHERE {clause}", params).fetchone()[0]
-        return [(_to_document(r), 0.0, r["snip"] or "") for r in rows], total
+        for r in self.conn.execute(sql, params):
+            yield _to_document(r), r["body"]
 
     # -- vocabulary (fuzzy matching, similarity) -----------------------------
+
+    def all_vocabulary(self, limit: int = 120_000) -> list[tuple[str, int]]:
+        rows = self.conn.execute(
+            "SELECT term, doc FROM doc_terms WHERE length(term) BETWEEN 2 AND 40 LIMIT ?",
+            (limit,),
+        )
+        return [(r["term"], r["doc"]) for r in rows]
 
     def terms_with_prefix(self, prefix: str, min_len: int, max_len: int,
                           limit: int = 5000) -> list[tuple[str, int]]:
@@ -384,6 +471,86 @@ class Database:
                 counts[r["term"]] = r["doc"]
         return counts
 
+    # -- pins & saved searches & duplicates ----------------------------------
+
+    def set_pinned(self, doc_id: int, pinned: bool) -> None:
+        with self.transaction():
+            if pinned:
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO pinned_docs (doc_id, pinned_at) VALUES (?, ?)",
+                    (doc_id, time.time()),
+                )
+            else:
+                self.conn.execute("DELETE FROM pinned_docs WHERE doc_id = ?", (doc_id,))
+
+    def toggle_pin(self, doc_id: int) -> bool:
+        row = self.conn.execute("SELECT 1 FROM pinned_docs WHERE doc_id = ?", (doc_id,)).fetchone()
+        new_state = row is None
+        self.set_pinned(doc_id, new_state)
+        return new_state
+
+    def save_search(self, name: str, query: str, filters_json: str = "{}") -> None:
+        name = name.strip()
+        if not name:
+            return
+        with self.transaction():
+            self.conn.execute(
+                """
+                INSERT INTO saved_searches (name, query, filters_json, created_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(name) DO UPDATE SET
+                    query = excluded.query,
+                    filters_json = excluded.filters_json,
+                    created_at = excluded.created_at
+                """,
+                (name, query.strip(), filters_json, time.time()),
+            )
+
+    def list_saved_searches(self) -> list[SavedSearch]:
+        rows = self.conn.execute(
+            "SELECT id, name, query, filters_json, created_at FROM saved_searches ORDER BY created_at DESC"
+        )
+        return [
+            SavedSearch(
+                id=r["id"], name=r["name"], query=r["query"],
+                filters_json=r["filters_json"], created_at=r["created_at"],
+            )
+            for r in rows
+        ]
+
+    def delete_saved_search(self, search_id: int) -> None:
+        with self.transaction():
+            self.conn.execute("DELETE FROM saved_searches WHERE id = ?", (search_id,))
+
+    def duplicate_groups(self, limit: int = 100) -> list[DuplicateGroup]:
+        hashes = self.conn.execute(
+            """
+            SELECT content_hash, size, count(*) AS cnt
+            FROM documents
+            WHERE error IS NULL AND content_hash != '' AND size > 0
+            GROUP BY content_hash
+            HAVING cnt > 1
+            ORDER BY (size * (cnt - 1)) DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+
+        groups: list[DuplicateGroup] = []
+        for h in hashes:
+            docs_rows = self.conn.execute(
+                f"SELECT {_DOC_COLS} FROM documents d LEFT JOIN pinned_docs p ON p.doc_id = d.id "
+                f"WHERE d.content_hash = ? AND d.error IS NULL ORDER BY d.mtime DESC",
+                (h["content_hash"],),
+            ).fetchall()
+            if len(docs_rows) > 1:
+                groups.append(DuplicateGroup(
+                    content_hash=h["content_hash"],
+                    size=int(h["size"]),
+                    docs=[_to_document(r) for r in docs_rows],
+                ))
+        return groups
+
     # -- stats ---------------------------------------------------------------
 
     def stats(self) -> IndexStats:
@@ -391,6 +558,18 @@ class Database:
             "SELECT count(*) AS n, coalesce(sum(size), 0) AS bytes FROM documents WHERE error IS NULL"
         ).fetchone()
         failed = self.conn.execute("SELECT count(*) FROM documents WHERE error IS NOT NULL").fetchone()[0]
+        pinned = self.conn.execute(
+            "SELECT count(*) FROM pinned_docs p JOIN documents d ON d.id = p.doc_id"
+        ).fetchone()[0]
+        dups = self.conn.execute(
+            """
+            SELECT coalesce(sum(cnt - 1), 0) FROM (
+                SELECT count(*) AS cnt FROM documents
+                WHERE error IS NULL AND content_hash != '' AND size > 0
+                GROUP BY content_hash HAVING cnt > 1
+            )
+            """
+        ).fetchone()[0]
         by_ext = {
             r["ext"]: r["n"]
             for r in self.conn.execute(
@@ -405,11 +584,14 @@ class Database:
         return IndexStats(
             documents=ok["n"], failed=failed, total_bytes=ok["bytes"], by_ext=by_ext,
             roots=self.roots(), last_indexed=self.last_indexed(), db_bytes=db_bytes,
+            pinned=pinned, duplicates=dups,
         )
 
     def failed_documents(self, limit: int = 200) -> list[Document]:
         rows = self.conn.execute(
-            f"SELECT {_DOC_COLS} FROM documents d WHERE d.error IS NOT NULL ORDER BY d.path LIMIT ?", (limit,)
+            f"SELECT {_DOC_COLS} FROM documents d LEFT JOIN pinned_docs p ON p.doc_id = d.id "
+            f"WHERE d.error IS NOT NULL ORDER BY d.path LIMIT ?",
+            (limit,),
         )
         return [_to_document(r) for r in rows]
 

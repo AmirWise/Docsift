@@ -14,16 +14,17 @@ from ...utils import shorten_home
 
 
 class SettingsDialog(QDialog):
-    """Combined settings dialog: general preferences (language, theme) and folders to index."""
+    """Combined settings dialog: general preferences (language, theme, behavior) and folders to index."""
 
     def __init__(self, settings: Settings, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle(tr("settings_dialog_title"))
         self.setModal(True)
-        self.resize(580, 540)
+        self.resize(580, 560)
         self._roots = list(settings.roots)
         self.run_update = False
         self.language_changed = False
+        self.theme_changed = False
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 16, 16, 16)
@@ -53,6 +54,8 @@ class SettingsDialog(QDialog):
         self.theme_combo = QComboBox(gen_group)
         self.theme_combo.addItem(tr("theme_dark"), "dark")
         self.theme_combo.addItem(tr("theme_light"), "light")
+        self.theme_combo.addItem(tr("theme_nord"), "nord")
+        self.theme_combo.addItem(tr("theme_paper"), "paper")
         current_theme_idx = self.theme_combo.findData(settings.theme)
         if current_theme_idx >= 0:
             self.theme_combo.setCurrentIndex(current_theme_idx)
@@ -77,11 +80,14 @@ class SettingsDialog(QDialog):
         self.fuzzy.setChecked(settings.fuzzy_search)
         self.on_launch = QCheckBox(tr("on_launch_checkbox"), options_group)
         self.on_launch.setChecked(settings.update_on_launch)
+        self.auto_watch = QCheckBox(tr("auto_watch_checkbox"), options_group)
+        self.auto_watch.setChecked(settings.auto_watch)
 
         opt_form.addRow(tr("skip_folders_named"), self.excluded)
         opt_form.addRow(tr("skip_files_larger"), self.max_size)
         opt_form.addRow("", self.fuzzy)
         opt_form.addRow("", self.on_launch)
+        opt_form.addRow("", self.auto_watch)
 
         general_layout.addWidget(gen_group)
         general_layout.addWidget(options_group)
@@ -122,7 +128,6 @@ class SettingsDialog(QDialog):
         self.tabs.addTab(general_widget, tr("tab_general"))
         self.tabs.addTab(folders_widget, tr("tab_folders"))
 
-        # Action buttons
         buttons = QHBoxLayout()
         cancel = QPushButton(tr("cancel"), self)
         cancel.clicked.connect(self.reject)
@@ -143,15 +148,18 @@ class SettingsDialog(QDialog):
 
     def apply_to(self, settings: Settings) -> None:
         new_lang = self.lang_combo.currentData()
+        new_theme = self.theme_combo.currentData()
         self.language_changed = (new_lang != settings.language)
+        self.theme_changed = (new_theme != settings.theme)
         settings.language = new_lang
         settings.rtl = (new_lang == "fa")
-        settings.theme = self.theme_combo.currentData()
+        settings.theme = new_theme
         settings.roots = list(self._roots)
         settings.excluded_dirs = [p.strip() for p in self.excluded.text().split(",") if p.strip()]
         settings.max_file_size_mb = self.max_size.value()
         settings.fuzzy_search = self.fuzzy.isChecked()
         settings.update_on_launch = self.on_launch.isChecked()
+        settings.auto_watch = self.auto_watch.isChecked()
 
     # -- internals -----------------------------------------------------------
 
@@ -186,5 +194,4 @@ class SettingsDialog(QDialog):
         self.accept()
 
 
-# Maintain backwards compatibility
 FoldersDialog = SettingsDialog

@@ -1,13 +1,12 @@
-"""Results list: a QListView with a delegate that paints each hit as a modern card."""
+"""Results list: QListView with a zero-HTML QTextLayout delegate for buttery-smooth 60fps scrolling."""
 from __future__ import annotations
 
-import html
 from pathlib import Path
 
-from PySide6.QtCore import QAbstractListModel, QModelIndex, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QAbstractListModel, QModelIndex, QPointF, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import (
     QAction, QColor, QContextMenuEvent, QFont, QFontMetrics, QKeyEvent, QPainter,
-    QPainterPath, QPen, QTextDocument, QTextOption,
+    QPainterPath, QPen, QTextCharFormat, QTextLayout, QTextOption,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QListView, QMenu, QStyle, QStyledItemDelegate, QStyleOptionViewItem,
@@ -17,19 +16,55 @@ from ... import shell
 from ...i18n import tr
 from ...models import SearchResult
 from ...utils import human_size, relative_time, shorten_home
-from .. import theme
+from .. import icons, theme
 
 RESULT_ROLE = Qt.ItemDataRole.UserRole
+
+
+def _parse_snippet(snippet: str) -> tuple[str, list[tuple[int, int]]]:
+    """Strip `\x01...\x02` markers into `(clean_text, [(start, len), ...])` without HTML parsing."""
+    collapsed = " ".join(snippet.split())
+    if "\x01" not in collapsed:
+        return collapsed, []
+    out: list[str] = []
+    spans: list[tuple[int, int]] = []
+    pos = 0
+    i = 0
+    n = len(collapsed)
+    while i < n:
+        s = collapsed.find("\x01", i)
+        if s == -1:
+            out.append(collapsed[i:])
+            break
+        if s > i:
+            seg = collapsed[i:s]
+            out.append(seg)
+            pos += len(seg)
+        e = collapsed.find("\x02", s + 1)
+        if e == -1:
+            seg = collapsed[s + 1:]
+            out.append(seg)
+            spans.append((pos, len(seg)))
+            break
+        seg = collapsed[s + 1:e]
+        out.append(seg)
+        if seg:
+            spans.append((pos, len(seg)))
+            pos += len(seg)
+        i = e + 1
+    return "".join(out), spans
 
 
 class ResultsModel(QAbstractListModel):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._items: list[SearchResult] = []
+        self._parsed_snippets: list[tuple[str, list[tuple[int, int]]]] = []
 
     def set_results(self, items: list[SearchResult]) -> None:
         self.beginResetModel()
         self._items = list(items)
+        self._parsed_snippets = [_parse_snippet(it.snippet) for it in self._items]
         self.endResetModel()
 
     def clear(self) -> None:
@@ -37,6 +72,17 @@ class ResultsModel(QAbstractListModel):
 
     def result_at(self, row: int) -> SearchResult | None:
         return self._items[row] if 0 <= row < len(self._items) else None
+
+    def parsed_snippet_at(self, row: int) -> tuple[str, list[tuple[int, int]]]:
+        return self._parsed_snippets[row] if 0 <= row < len(self._parsed_snippets) else ("", [])
+
+    def update_doc_pin(self, doc_id: int, pinned: bool) -> None:
+        for row, item in enumerate(self._items):
+            if item.doc.id == doc_id:
+                item.doc.pinned = pinned
+                idx = self.index(row, 0)
+                self.dataChanged.emit(idx, idx)
+                break
 
     def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:
         return 0 if parent.isValid() else len(self._items)
@@ -54,29 +100,14 @@ class ResultsModel(QAbstractListModel):
         return None
 
 
-def snippet_to_html(snippet: str, pal: theme.Palette) -> str:
-    text = html.escape(" ".join(snippet.split()))
-    open_tag = (
-        f'<span style="background-color:{pal.highlight_bg}; color:{pal.highlight_fg}; '
-        f'font-weight:600; border-radius:3px; padding:1px 3px;">'
-    )
-    text = text.replace("\x01", open_tag).replace("\x02", "</span>")
-    return f'<span style="color:{pal.text};">{text}</span>'
-
-
 class ResultDelegate(QStyledItemDelegate):
     MARGIN_X = 6
     MARGIN_Y = 4
     PAD = 12
 
-    def __init__(self, parent=None) -> None:
-        super().__init__(parent)
-        self._doc = QTextDocument()
-        self._doc.setDocumentMargin(0)
-
     def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:
         fm = QFontMetrics(option.font)
-        height = fm.height() * 4 + self.PAD * 2 + 10 + self.MARGIN_Y * 2
+        height = fm.height() * 4 + self.PAD * 2 + 12 + self.MARGIN_Y * 2
         return QSize(max(option.rect.width(), 200), height)
 
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex) -> None:
@@ -95,16 +126,15 @@ class ResultDelegate(QStyledItemDelegate):
 
         rect = QRectF(option.rect).adjusted(self.MARGIN_X, self.MARGIN_Y, -self.MARGIN_X, -self.MARGIN_Y)
         path = QPainterPath()
-        path.addRoundedRect(rect, 10, 10)
+        path.addRoundedRect(rect, 11, 11)
 
-        # Card background & border
         bg_color = pal.accent_soft if selected else (pal.hover if hovered else pal.surface)
         painter.fillPath(path, QColor(bg_color))
-        border_pen = QPen(QColor(pal.accent if selected else pal.border), 1)
+        border_pen = QPen(QColor(pal.accent if selected else pal.border), 1.3 if selected else 1.0)
         painter.setPen(border_pen)
         painter.drawPath(path)
 
-        base_font = QFont(option.font)
+        base_font = option.font
         fm = QFontMetrics(base_font)
         line = fm.height()
         x = rect.left() + self.PAD
@@ -117,7 +147,7 @@ class ResultDelegate(QStyledItemDelegate):
         badge_font.setPointSizeF(max(base_font.pointSizeF() - 2, 7.5))
         badge_font.setBold(True)
         bfm = QFontMetrics(badge_font)
-        label = item.doc.type_label
+        label = item.doc.type_label or "DOC"
         badge_w = bfm.horizontalAdvance(label) + 16
         badge_x = right - badge_w if is_rtl else x
         badge = QRectF(badge_x, y + 1, badge_w, line - 1)
@@ -128,9 +158,18 @@ class ResultDelegate(QStyledItemDelegate):
         painter.setPen(QColor("#ffffff"))
         painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, label)
 
-        # 2. Metadata (date, size, and hits count if > 1)
+        # Optional pin star next to badge
+        star_offset = 0
+        if item.doc.pinned:
+            star_size = max(12, line - 4)
+            star_x = (badge_x - star_size - 6) if is_rtl else (badge_x + badge_w + 6)
+            star_pm = icons.pixmap("star_filled", pal.warning, star_size)
+            painter.drawPixmap(int(star_x), int(y + 2), star_pm)
+            star_offset = star_size + 6
+
+        # 2. Metadata (date, size, hits)
         meta_parts = [relative_time(item.doc.mtime), human_size(item.doc.size)]
-        if item.hits > 1:
+        if item.hits > 0:
             meta_parts.append(tr("hits_count", count=item.hits))
         meta = "  ·  ".join(meta_parts)
         painter.setFont(base_font)
@@ -153,10 +192,10 @@ class ResultDelegate(QStyledItemDelegate):
         nfm = QFontMetrics(name_font)
         if is_rtl:
             name_x = x + meta_w + 12
-            name_w = max(right - badge_w - 8 - name_x, 40)
+            name_w = max(right - badge_w - star_offset - 8 - name_x, 40)
             name_align = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         else:
-            name_x = x + badge_w + 8
+            name_x = x + badge_w + star_offset + 8
             name_w = max(right - meta_w - 12 - name_x, 40)
             name_align = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
 
@@ -180,26 +219,56 @@ class ResultDelegate(QStyledItemDelegate):
             fm.elidedText(folder, Qt.TextElideMode.ElideMiddle, int(right - x)),
         )
 
-        # 5. Highlighted snippet (two lines, clipped)
+        # 5. Highlighted snippet via fast QTextLayout (no HTML parser overhead!)
         y += line + 6
-        width = right - x
-        self._doc.setDefaultFont(base_font)
-        self._doc.setTextWidth(width)
-        if is_rtl:
-            self._doc.setDefaultTextOption(QTextOption(Qt.AlignmentFlag.AlignRight))
+        width = max(right - x, 40)
+        model = index.model()
+        if isinstance(model, ResultsModel):
+            snip_text, spans = model.parsed_snippet_at(index.row())
         else:
-            self._doc.setDefaultTextOption(QTextOption(Qt.AlignmentFlag.AlignLeft))
-        self._doc.setHtml(snippet_to_html(item.snippet, pal))
-        painter.translate(x, y)
-        painter.setClipRect(QRectF(0, 0, width, line * 2 + 6))
+            snip_text, spans = _parse_snippet(item.snippet)
+
+        layout = QTextLayout(snip_text, base_font)
+        text_opt = QTextOption(Qt.AlignmentFlag.AlignRight if is_rtl else Qt.AlignmentFlag.AlignLeft)
+        text_opt.setWrapMode(QTextOption.WrapMode.WordWrap)
+        layout.setTextOption(text_opt)
+
+        if spans:
+            hl_fmt = QTextCharFormat()
+            hl_fmt.setBackground(QColor(pal.highlight_bg))
+            hl_fmt.setForeground(QColor(pal.highlight_fg))
+            hl_fmt.setFontWeight(QFont.Weight.DemiBold)
+            ranges = []
+            for start, length in spans:
+                r = QTextLayout.FormatRange()
+                r.start = start
+                r.length = length
+                r.format = hl_fmt
+                ranges.append(r)
+            layout.setFormats(ranges)
+
+        layout.beginLayout()
+        cur_y = 0.0
+        max_h = line * 2 + 2
+        while cur_y < max_h:
+            tline = layout.createLine()
+            if not tline.isValid():
+                break
+            tline.setLineWidth(width)
+            tline.setPosition(QPointF(0.0, cur_y))
+            cur_y += line
+        layout.endLayout()
+
         painter.setPen(QColor(pal.text))
-        self._doc.drawContents(painter)
+        painter.setClipRect(QRectF(x, y, width, line * 2 + 4))
+        layout.draw(painter, QPointF(x, y))
 
         painter.restore()
 
 
 class ResultsList(QListView):
     similar_requested = Signal(object)
+    pin_toggled = Signal(object)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -232,7 +301,6 @@ class ResultsList(QListView):
         self.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
-        # Ctrl+C copies the full path of the selected document
         if (
             event.key() == Qt.Key.Key_C
             and event.modifiers() == Qt.KeyboardModifier.ControlModifier
@@ -241,7 +309,6 @@ class ResultsList(QListView):
             if res is not None:
                 QApplication.clipboard().setText(res.doc.path)
                 return
-        # Enter / Return opens the document
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             if event.modifiers() == Qt.KeyboardModifier.ShiftModifier:
                 res = self.current_result()
@@ -268,6 +335,10 @@ class ResultsList(QListView):
         reveal_act.setShortcut("Shift+Enter")
         reveal_act.triggered.connect(lambda: shell.reveal_file(item.doc.path))
         menu.addAction(reveal_act)
+
+        pin_act = QAction(tr("unpin_doc") if item.doc.pinned else tr("pin_doc"), menu)
+        pin_act.triggered.connect(lambda: self.pin_toggled.emit(item.doc))
+        menu.addAction(pin_act)
 
         menu.addSeparator()
 

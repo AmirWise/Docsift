@@ -13,15 +13,17 @@ log = logging.getLogger(__name__)
 DEFAULT_EXCLUDES = [
     ".git", ".hg", ".svn",
     "node_modules", "__pycache__", ".venv", "venv", ".tox",
-    ".idea", ".vscode",
+    ".idea", ".vscode", "target", "dist", "build",
     "$RECYCLE.BIN", "System Volume Information",
 ]
+
+VALID_THEMES = ("dark", "light", "nord", "paper")
 
 
 @dataclass
 class Settings:
     roots: list[str] = field(default_factory=list)
-    theme: str = "dark"                      # "dark" or "light"
+    theme: str = "dark"                      # "dark", "light", "nord", or "paper"
     font_family: str = ""                    # empty = first font found in fonts/, else system default
     font_size: int = 10
     max_file_size_mb: int = 50
@@ -29,13 +31,15 @@ class Settings:
     excluded_dirs: list[str] = field(default_factory=lambda: list(DEFAULT_EXCLUDES))
     fuzzy_search: bool = True
     update_on_launch: bool = True
+    auto_watch: bool = True                  # auto-sync modified folders in background
+    show_sidebar: bool = True
     results_limit: int = 200
     history_limit: int = 30
     worker_threads: int = 0                  # 0 = pick automatically
     window_geometry: str = ""
     splitter_sizes: list[int] = field(default_factory=list)
     rtl: bool = False                        # Right-to-left text direction for Persian/Arabic
-    language: str = "en"                      # Language code: "en" or "fa"
+    language: str = "en"                     # Language code: "en" or "fa"
 
     # -- persistence ---------------------------------------------------------
 
@@ -56,7 +60,7 @@ class Settings:
             if key in known:
                 setattr(settings, key, value)
         settings.roots = [r for r in settings.roots if isinstance(r, str)]
-        if settings.theme not in ("dark", "light"):
+        if settings.theme not in VALID_THEMES:
             settings.theme = "dark"
         if settings.language not in ("en", "fa"):
             settings.language = "en"

@@ -1,15 +1,13 @@
-"""'Related files' the cheap way: pick the most distinctive words of a
-document (tf-idf against the index vocabulary) and run them as an OR query.
-Same idea as Lucene's MoreLikeThis, minus the machinery.
-"""
+"""'Related files': pick the most distinctive words of a document via TF-IDF and run an OR query."""
 from __future__ import annotations
 
 import math
 import re
 from collections import Counter
 
+from .._native import CORE
+from ..normalizer import PERSIAN_STOPWORDS, normalize_text
 from ..storage import Database
-from .normalizer import PERSIAN_STOPWORDS, normalize_text
 
 _WORD = re.compile(r"[^\W_]{3,}", re.UNICODE)
 
@@ -30,15 +28,19 @@ STOPWORDS = _ENGLISH_STOPWORDS | PERSIAN_STOPWORDS
 
 
 def key_terms(text: str, db: Database, count: int = 12, candidates: int = 80) -> list[str]:
-    normalized = normalize_text(text)
-    freq = Counter(
-        w for w in _WORD.findall(normalized.lower())
-        if w not in STOPWORDS and len(w) <= 30 and not w.isdigit()
-    )
-    if not freq:
+    if CORE is not None:
+        top = CORE.term_freq(text, STOPWORDS, candidates)
+    else:
+        normalized = normalize_text(text)
+        freq = Counter(
+            w for w in _WORD.findall(normalized.lower())
+            if w not in STOPWORDS and len(w) <= 30 and not w.isdigit()
+        )
+        top = freq.most_common(candidates)
+
+    if not top:
         return []
 
-    top = freq.most_common(candidates)
     doc_counts = db.term_doc_counts([w for w, _ in top])
     total_docs = max(db.document_count(), 1)
 
@@ -48,7 +50,7 @@ def key_terms(text: str, db: Database, count: int = 12, candidates: int = 80) ->
         if df == 0:
             continue
         if total_docs > 10 and df > total_docs * 0.5:
-            continue  # appears in half the collection; useless for similarity
+            continue
         idf = math.log(1 + total_docs / (1 + df))
         scored.append(((1 + math.log(tf)) * idf, word))
 

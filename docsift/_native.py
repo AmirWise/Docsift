@@ -1,0 +1,357 @@
+"""Python ctypes bindings to the compiled Rust `docsift_core` shared library.
+
+Falls back gracefully if the native library is not present on a platform
+where it hasn't been compiled yet.
+"""
+from __future__ import annotations
+
+import ctypes
+import logging
+import struct
+import sys
+from pathlib import Path
+
+log = logging.getLogger(__name__)
+
+
+class _RustBuf(ctypes.Structure):
+    _fields_ = [
+        ("ptr", ctypes.POINTER(ctypes.c_uint8)),
+        ("len", ctypes.c_size_t),
+        ("cap", ctypes.c_size_t),
+    ]
+
+
+def _find_library() -> Path | None:
+    if sys.platform == "win32":
+        names = ("docsift_core.dll",)
+    elif sys.platform == "darwin":
+        names = ("libdocsift_core.dylib", "docsift_core.dylib")
+    else:
+        names = ("libdocsift_core.so", "docsift_core.so")
+
+    candidates: list[Path] = []
+    pkg_dir = Path(__file__).resolve().parent
+    for name in names:
+        candidates.append(pkg_dir / name)
+        candidates.append(pkg_dir.parent / "rust" / "docsift_core" / "target" / "release" / name)
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        for name in names:
+            candidates.append(Path(meipass) / "docsift" / name)
+            candidates.append(Path(meipass) / name)
+
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+class _NativeCore:
+    def __init__(self, lib_path: Path) -> None:
+        self._lib = ctypes.CDLL(str(lib_path))
+        self.lib_path = lib_path
+
+        self._lib.docsift_free_buf.argtypes = [ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t, ctypes.c_size_t]
+        self._lib.docsift_free_buf.restype = None
+
+        self._lib.docsift_version.argtypes = []
+        self._lib.docsift_version.restype = _RustBuf
+
+        for fn in (self._lib.docsift_normalize_text, self._lib.docsift_clean_text, self._lib.docsift_content_hash):
+            fn.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
+            fn.restype = _RustBuf
+
+        self._lib.docsift_word_count.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
+        self._lib.docsift_word_count.restype = ctypes.c_size_t
+
+        self._lib.docsift_scan_roots.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint64]
+        self._lib.docsift_scan_roots.restype = _RustBuf
+
+        self._lib.docsift_parse_text_file.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_size_t]
+        self._lib.docsift_parse_text_file.restype = _RustBuf
+
+        self._lib.docsift_parse_text_batch.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_size_t]
+        self._lib.docsift_parse_text_batch.restype = _RustBuf
+
+        self._lib.docsift_extract_markup.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint8, ctypes.c_size_t]
+        self._lib.docsift_extract_markup.restype = _RustBuf
+
+        self._lib.docsift_set_vocab.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
+        self._lib.docsift_set_vocab.restype = ctypes.c_size_t
+
+        self._lib.docsift_fuzzy_match.argtypes = [
+            ctypes.c_char_p, ctypes.c_size_t,
+            ctypes.c_char_p, ctypes.c_size_t,
+            ctypes.c_size_t,
+        ]
+        self._lib.docsift_fuzzy_match.restype = _RustBuf
+
+        self._lib.docsift_find_spans.argtypes = [
+            ctypes.c_char_p, ctypes.c_size_t,
+            ctypes.c_char_p, ctypes.c_size_t,
+            ctypes.c_size_t, ctypes.c_uint8,
+        ]
+        self._lib.docsift_find_spans.restype = _RustBuf
+
+        self._lib.docsift_count_and_snippet.argtypes = [
+            ctypes.c_char_p, ctypes.c_size_t,
+            ctypes.c_char_p, ctypes.c_size_t,
+            ctypes.c_uint8, ctypes.c_size_t,
+        ]
+        self._lib.docsift_count_and_snippet.restype = _RustBuf
+
+        self._lib.docsift_term_freq.argtypes = [
+            ctypes.c_char_p, ctypes.c_size_t,
+            ctypes.c_char_p, ctypes.c_size_t,
+            ctypes.c_size_t,
+        ]
+        self._lib.docsift_term_freq.restype = _RustBuf
+
+    def _take_bytes(self, rbuf: _RustBuf) -> bytes:
+        try:
+            if not rbuf.ptr or rbuf.len == 0:
+                return b""
+            return ctypes.string_at(rbuf.ptr, rbuf.len)
+        finally:
+            self._lib.docsift_free_buf(rbuf.ptr, rbuf.len, rbuf.cap)
+
+    def _take_str(self, rbuf: _RustBuf) -> str:
+        return self._take_bytes(rbuf).decode("utf-8", errors="replace")
+
+    def version(self) -> str:
+        return self._take_str(self._lib.docsift_version())
+
+    def normalize_text(self, text: str) -> str:
+        if not text:
+            return ""
+        raw = text.encode("utf-8", errors="surrogatepass")
+        return self._take_str(self._lib.docsift_normalize_text(raw, len(raw)))
+
+    def clean_text(self, text: str) -> str:
+        if not text:
+            return ""
+        raw = text.encode("utf-8", errors="surrogatepass")
+        return self._take_str(self._lib.docsift_clean_text(raw, len(raw)))
+
+    def word_count(self, text: str) -> int:
+        if not text:
+            return 0
+        raw = text.encode("utf-8", errors="surrogatepass")
+        return int(self._lib.docsift_word_count(raw, len(raw)))
+
+    def content_hash(self, data: bytes) -> str:
+        return self._take_str(self._lib.docsift_content_hash(data, len(data)))
+
+    @staticmethod
+    def _pack_strs(items: list[str] | tuple[str, ...] | set[str] | frozenset[str]) -> bytearray:
+        buf = bytearray(struct.pack("<I", len(items)))
+        for s in items:
+            b = s.encode("utf-8")
+            buf.extend(struct.pack("<I", len(b)))
+            buf.extend(b)
+        return buf
+
+    @staticmethod
+    def _unpack_str(mv: memoryview, off: int) -> tuple[str, int]:
+        (n,) = struct.unpack_from("<I", mv, off)
+        off += 4
+        s = bytes(mv[off:off + n]).decode("utf-8", errors="replace")
+        return s, off + n
+
+    def scan_roots(
+        self,
+        roots: list[str],
+        extensions: list[str] | frozenset[str],
+        excluded_dirs: list[str] | set[str],
+        max_bytes: int,
+    ) -> list[tuple[str, str, int, float]]:
+        payload = bytearray()
+        payload.extend(self._pack_strs(list(roots)))
+        payload.extend(self._pack_strs(list(extensions)))
+        payload.extend(self._pack_strs(list(excluded_dirs)))
+        raw = bytes(payload)
+        out = self._take_bytes(self._lib.docsift_scan_roots(raw, len(raw), max_bytes))
+        mv = memoryview(out)
+        (count,) = struct.unpack_from("<I", mv, 0)
+        off = 4
+        items: list[tuple[str, str, int, float]] = []
+        for _ in range(count):
+            path, off = self._unpack_str(mv, off)
+            root, off = self._unpack_str(mv, off)
+            size, mtime = struct.unpack_from("<Qd", mv, off)
+            off += 16
+            items.append((path, root, size, mtime))
+        return items
+
+    def parse_text_file(self, path: str, max_chars: int) -> tuple[bool, str, str, str, int]:
+        raw = path.encode("utf-8")
+        out = self._take_bytes(self._lib.docsift_parse_text_file(raw, len(raw), max_chars))
+        mv = memoryview(out)
+        ok = mv[0] == 1
+        off = 1
+        if ok:
+            title, off = self._unpack_str(mv, off)
+            text, off = self._unpack_str(mv, off)
+            chash, off = self._unpack_str(mv, off)
+            (wc,) = struct.unpack_from("<Q", mv, off)
+            return True, title, text, chash, wc
+        err, _ = self._unpack_str(mv, off)
+        return False, "", err, "", 0
+
+    def parse_text_batch(
+        self, paths: list[str], max_chars: int
+    ) -> list[tuple[bool, str, str, str, int]]:
+        raw = bytes(self._pack_strs(paths))
+        out = self._take_bytes(self._lib.docsift_parse_text_batch(raw, len(raw), max_chars))
+        mv = memoryview(out)
+        (count,) = struct.unpack_from("<I", mv, 0)
+        off = 4
+        res: list[tuple[bool, str, str, str, int]] = []
+        for _ in range(count):
+            ok = mv[off] == 1
+            off += 1
+            if ok:
+                title, off = self._unpack_str(mv, off)
+                text, off = self._unpack_str(mv, off)
+                chash, off = self._unpack_str(mv, off)
+                (wc,) = struct.unpack_from("<Q", mv, off)
+                off += 8
+                res.append((True, title, text, chash, wc))
+            else:
+                err, off = self._unpack_str(mv, off)
+                res.append((False, "", err, "", 0))
+        return res
+
+    def extract_markup(self, xml_or_html: str | bytes, kind: int, max_chars: int) -> tuple[str, str]:
+        raw = xml_or_html.encode("utf-8", errors="replace") if isinstance(xml_or_html, str) else xml_or_html
+        out = self._take_bytes(self._lib.docsift_extract_markup(raw, len(raw), kind, max_chars))
+        mv = memoryview(out)
+        title, off = self._unpack_str(mv, 0)
+        text, _ = self._unpack_str(mv, off)
+        return title, text
+
+    def set_vocab(self, vocab: list[tuple[str, int]]) -> int:
+        buf = bytearray(struct.pack("<I", len(vocab)))
+        for term, dc in vocab:
+            tb = term.encode("utf-8")
+            buf.extend(struct.pack("<I", len(tb)))
+            buf.extend(tb)
+            buf.extend(struct.pack("<q", dc))
+        raw = bytes(buf)
+        return int(self._lib.docsift_set_vocab(raw, len(raw)))
+
+    def fuzzy_match(
+        self, word: str, vocab: list[tuple[str, int]] | None = None, limit: int = 3
+    ) -> list[str]:
+        wb = word.encode("utf-8")
+        if vocab is None:
+            out = self._take_bytes(self._lib.docsift_fuzzy_match(wb, len(wb), None, 0, limit))
+        else:
+            buf = bytearray(struct.pack("<I", len(vocab)))
+            for term, dc in vocab:
+                tb = term.encode("utf-8")
+                buf.extend(struct.pack("<I", len(tb)))
+                buf.extend(tb)
+                buf.extend(struct.pack("<q", dc))
+            vraw = bytes(buf)
+            out = self._take_bytes(self._lib.docsift_fuzzy_match(wb, len(wb), vraw, len(vraw), limit))
+        mv = memoryview(out)
+        (count,) = struct.unpack_from("<I", mv, 0)
+        off = 4
+        matches: list[str] = []
+        for _ in range(count):
+            t, off = self._unpack_str(mv, off)
+            matches.append(t)
+        return matches
+
+    @staticmethod
+    def _pack_terms(terms: list[tuple[str, bool, bool]]) -> bytes:
+        buf = bytearray(struct.pack("<I", len(terms)))
+        for text, is_phrase, whole_word in terms:
+            tb = text.encode("utf-8")
+            buf.extend(struct.pack("<I", len(tb)))
+            buf.extend(tb)
+            buf.append(1 if is_phrase else 0)
+            buf.append(1 if whole_word else 0)
+        return bytes(buf)
+
+    def find_spans(
+        self,
+        text: str,
+        terms: list[tuple[str, bool, bool]],
+        max_spans: int = 800,
+        case_sensitive: bool = False,
+    ) -> list[tuple[int, int]]:
+        if not text or not terms:
+            return []
+        raw = text.encode("utf-8", errors="replace")
+        traw = self._pack_terms(terms)
+        out = self._take_bytes(
+            self._lib.docsift_find_spans(raw, len(raw), traw, len(traw), max_spans, 1 if case_sensitive else 0)
+        )
+        mv = memoryview(out)
+        (count,) = struct.unpack_from("<I", mv, 0)
+        spans: list[tuple[int, int]] = []
+        off = 4
+        for _ in range(count):
+            s, e = struct.unpack_from("<II", mv, off)
+            off += 8
+            spans.append((s, e))
+        return spans
+
+    def count_and_snippet(
+        self,
+        text: str,
+        terms: list[tuple[str, bool, bool]],
+        case_sensitive: bool = False,
+        radius: int = 70,
+    ) -> tuple[int, str]:
+        if not text:
+            return 0, ""
+        raw = text.encode("utf-8", errors="replace")
+        traw = self._pack_terms(terms)
+        out = self._take_bytes(
+            self._lib.docsift_count_and_snippet(raw, len(raw), traw, len(traw), 1 if case_sensitive else 0, radius)
+        )
+        mv = memoryview(out)
+        (hits,) = struct.unpack_from("<I", mv, 0)
+        snip, _ = self._unpack_str(mv, 4)
+        return hits, snip
+
+    def term_freq(self, text: str, stopwords: frozenset[str], top_n: int = 80) -> list[tuple[str, int]]:
+        if not text:
+            return []
+        raw = text.encode("utf-8", errors="replace")
+        sw_raw = bytes(self._pack_strs(stopwords))
+        out = self._take_bytes(self._lib.docsift_term_freq(raw, len(raw), sw_raw, len(sw_raw), top_n))
+        mv = memoryview(out)
+        (count,) = struct.unpack_from("<I", mv, 0)
+        off = 4
+        pairs: list[tuple[str, int]] = []
+        for _ in range(count):
+            w, off = self._unpack_str(mv, off)
+            (freq,) = struct.unpack_from("<I", mv, off)
+            off += 4
+            pairs.append((w, freq))
+        return pairs
+
+
+def _load_core() -> _NativeCore | None:
+    path = _find_library()
+    if path is None:
+        return None
+    try:
+        core = _NativeCore(path)
+        log.info("Loaded Rust docsift_core v%s from %s", core.version(), path.name)
+        return core
+    except Exception as exc:
+        log.warning("Could not load Rust core (%s); falling back to Python", exc)
+        return None
+
+
+CORE: _NativeCore | None = _load_core()
+
+
+def has_rust_core() -> bool:
+    return CORE is not None

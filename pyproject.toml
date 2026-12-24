@@ -4,12 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "docsift"
-version = "0.4.0"
-description = "Fast, modern, offline full-text document search with Persian and Arabic support"
+version = "0.5.0"
+description = "Fast, modern, offline full-text document search powered by Rust + SQLite FTS5 + Qt"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
-keywords = ["search", "full-text", "sqlite", "fts5", "desktop", "offline", "persian", "arabic", "multilingual"]
+keywords = ["search", "full-text", "rust", "sqlite", "fts5", "desktop", "offline", "persian", "arabic"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Environment :: X11 Applications :: Qt",
@@ -18,12 +18,13 @@ classifiers = [
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Rust",
     "Topic :: Text Processing :: Indexing",
 ]
 dependencies = [
     "PySide6>=6.6",
     "pypdf>=4.0",
-    "python-docx>=1.1",
 ]
 
 [project.optional-dependencies]
@@ -34,6 +35,9 @@ docsift = "docsift.app:main"
 
 [tool.setuptools.packages.find]
 include = ["docsift*"]
+
+[tool.setuptools.package-data]
+docsift = ["*.dll", "*.so", "*.dylib"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
