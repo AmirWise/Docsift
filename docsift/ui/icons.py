@@ -147,6 +147,19 @@ _SVGS: dict[str, str] = {
         '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>'
         '<polyline points="14 2 14 8 20 8"/></svg>'
     ),
+    "database": (
+        '<svg viewBox="0 0 24 24" fill="none" stroke="{c}" stroke-width="2" '
+        'stroke-linecap="round" stroke-linejoin="round">'
+        '<ellipse cx="12" cy="5" rx="9" ry="3"/>'
+        '<path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/>'
+        '<path d="M3 12c0 1.66 4 3 9 3s9-1.34 9-3"/></svg>'
+    ),
+    "table": (
+        '<svg viewBox="0 0 24 24" fill="none" stroke="{c}" stroke-width="2" '
+        'stroke-linecap="round" stroke-linejoin="round">'
+        '<rect x="3" y="3" width="18" height="18" rx="2"/>'
+        '<path d="M3 9h18M3 15h18M9 3v18"/></svg>'
+    ),
 }
 
 

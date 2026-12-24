@@ -9,11 +9,12 @@ from pathlib import Path
 from PySide6.QtCore import QByteArray, QMetaObject, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QCloseEvent, QDragEnterEvent, QDropEvent, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QApplication, QDialog, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QInputDialog, QLabel,
+    QApplication, QButtonGroup, QDialog, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QInputDialog, QLabel,
     QMainWindow, QMessageBox, QPushButton, QSplitter, QStackedWidget, QToolButton, QVBoxLayout, QWidget,
 )
 
 from .. import APP_NAME, __version__, paths, shell
+from ..bigdata import BIGDATA_EXTENSIONS
 from ..i18n import set_language, tr
 from ..models import Document, SavedSearch, SearchResponse
 from ..settings import Settings, VALID_THEMES
@@ -21,7 +22,7 @@ from ..storage import Database
 from ..utils import format_date
 from . import icons, theme
 from .widgets import (
-    DuplicatesDialog, EmptyState, FailedFilesDialog, FilterBar, PreviewPane,
+    BigDataView, DuplicatesDialog, EmptyState, FailedFilesDialog, FilterBar, PreviewPane,
     ResultsList, SearchBar, SettingsDialog, Sidebar, StatusWidget,
 )
 from .workers import IndexWorker, QuickWatchWorker, SearchBackend
@@ -116,6 +117,33 @@ class MainWindow(QMainWindow):
         header.addWidget(brand)
         header.addSpacing(4)
         header.addWidget(self.tagline)
+        header.addSpacing(14)
+
+        # Workspace mode switcher: Documents vs Big Data / DB
+        self._app_mode_group = QButtonGroup(central)
+        self._app_mode_group.setExclusive(True)
+        self.mode_docs_btn = QToolButton(central)
+        self.mode_docs_btn.setText(tr("mode_documents"))
+        self.mode_docs_btn.setCheckable(True)
+        self.mode_docs_btn.setChecked(True)
+        self.mode_docs_btn.setProperty("mode", True)
+        self.mode_docs_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.mode_docs_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        self.mode_bigdata_btn = QToolButton(central)
+        self.mode_bigdata_btn.setText(tr("mode_bigdata"))
+        self.mode_bigdata_btn.setCheckable(True)
+        self.mode_bigdata_btn.setProperty("mode", True)
+        self.mode_bigdata_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.mode_bigdata_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        self._app_mode_group.addButton(self.mode_docs_btn, 0)
+        self._app_mode_group.addButton(self.mode_bigdata_btn, 1)
+        self.mode_docs_btn.clicked.connect(lambda: self._switch_app_mode(0))
+        self.mode_bigdata_btn.clicked.connect(lambda: self._switch_app_mode(1))
+
+        header.addWidget(self.mode_docs_btn)
+        header.addWidget(self.mode_bigdata_btn)
         header.addStretch(1)
 
         self.folders_button = QPushButton(tr("folders_btn"), central)
@@ -251,10 +279,25 @@ class MainWindow(QMainWindow):
         self.status = StatusWidget(central)
         self.status.cancel_requested.connect(self.cancel_indexing)
 
+        # Documents workspace container
+        docs_page = QWidget(central)
+        docs_lay = QVBoxLayout(docs_page)
+        docs_lay.setContentsMargins(0, 0, 0, 0)
+        docs_lay.setSpacing(10)
+        docs_lay.addWidget(self.search_bar)
+        docs_lay.addWidget(self.filter_bar)
+        docs_lay.addLayout(workspace, 1)
+
+        # Big Data / Massive DB workspace container
+        self.bigdata_view = BigDataView(initial_paths=self.settings.bigdata_paths, parent=central)
+        self.bigdata_view.paths_changed.connect(self._on_bigdata_paths_changed)
+
+        self.main_stack = QStackedWidget(central)
+        self.main_stack.addWidget(docs_page)
+        self.main_stack.addWidget(self.bigdata_view)
+
         root.addLayout(header)
-        root.addWidget(self.search_bar)
-        root.addWidget(self.filter_bar)
-        root.addLayout(workspace, 1)
+        root.addWidget(self.main_stack, 1)
         root.addWidget(self.status)
         self.setCentralWidget(central)
 
@@ -280,6 +323,8 @@ class MainWindow(QMainWindow):
         self.settings_button.setIcon(icons.icon("settings", pal.text, 15))
         self.shortcuts_button.setIcon(icons.icon("help", pal.text_muted, 15))
         self.export_button.setIcon(icons.icon("export", pal.accent, 14))
+        self.mode_docs_btn.setIcon(icons.icon("file", pal.accent, 14))
+        self.mode_bigdata_btn.setIcon(icons.icon("database", pal.accent, 14))
         is_dark_family = self.settings.theme in ("dark", "nord")
         self.theme_button.setIcon(icons.icon("sun" if is_dark_family else "moon", pal.text, 15))
 
@@ -310,7 +355,24 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+Return"), self, activated=self._open_first)
         QShortcut(QKeySequence("F1"), self, activated=self.show_shortcuts_dialog)
         QShortcut(QKeySequence("Ctrl+E"), self, activated=self.export_results)
+        QShortcut(QKeySequence("Ctrl+1"), self, activated=lambda: self._switch_app_mode(0))
+        QShortcut(QKeySequence("Ctrl+2"), self, activated=lambda: self._switch_app_mode(1))
         QShortcut(QKeySequence("Escape"), self, activated=self._on_escape)
+
+    def _switch_app_mode(self, idx: int) -> None:
+        self.main_stack.setCurrentIndex(idx)
+        self.mode_docs_btn.setChecked(idx == 0)
+        self.mode_bigdata_btn.setChecked(idx == 1)
+        is_docs = (idx == 0)
+        for w in (self.sidebar_btn, self.folders_button, self.update_button, self.rebuild_button):
+            w.setVisible(is_docs)
+
+    def _on_bigdata_paths_changed(self, paths_list: list[str]) -> None:
+        self.settings.bigdata_paths = list(paths_list)
+        try:
+            self.settings.save()
+        except OSError:
+            pass
 
     # -- sidebar & quick views -----------------------------------------------
 
@@ -390,19 +452,28 @@ class MainWindow(QMainWindow):
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
         if event.mimeData().hasUrls():
             for url in event.mimeData().urls():
-                if url.isLocalFile() and Path(url.toLocalFile()).is_dir():
-                    event.acceptProposedAction()
-                    return
+                if url.isLocalFile():
+                    p = Path(url.toLocalFile())
+                    if p.is_dir() or (p.is_file() and p.suffix.lower() in BIGDATA_EXTENSIONS):
+                        event.acceptProposedAction()
+                        return
         super().dragEnterEvent(event)
 
     def dropEvent(self, event: QDropEvent) -> None:
-        added_any = False
         if event.mimeData().hasUrls():
-            for url in event.mimeData().urls():
-                if url.isLocalFile():
-                    p = Path(url.toLocalFile())
-                    if p.is_dir() and self.settings.add_root(p):
-                        added_any = True
+            local_paths = [Path(u.toLocalFile()) for u in event.mimeData().urls() if u.isLocalFile()]
+            # If in Big Data mode or dropped big DB files directly, open in Big Data Explorer
+            if self.main_stack.currentIndex() == 1 or any(
+                p.is_file() and p.suffix.lower() in BIGDATA_EXTENSIONS for p in local_paths
+            ):
+                self._switch_app_mode(1)
+                self.bigdata_view.add_paths([str(p) for p in local_paths])
+                event.acceptProposedAction()
+                return
+            added_any = False
+            for p in local_paths:
+                if p.is_dir() and self.settings.add_root(p):
+                    added_any = True
             if added_any:
                 self.settings.save()
                 self._refresh_stats()
@@ -834,6 +905,9 @@ class MainWindow(QMainWindow):
         self.sidebar.retranslate_ui()
         self.preview.retranslate_ui()
         self.status.retranslate_ui()
+        self.mode_docs_btn.setText(tr("mode_documents"))
+        self.mode_bigdata_btn.setText(tr("mode_bigdata"))
+        self.bigdata_view.retranslate_ui()
 
         if self._response is None or not self._response.results:
             self._show_idle_state()
@@ -901,6 +975,7 @@ class MainWindow(QMainWindow):
         self.sidebar.refresh_theme()
         self.results.viewport().update()
         self.preview.refresh_theme()
+        self.bigdata_view.refresh_theme()
 
     def toggle_theme(self) -> None:
         idx = VALID_THEMES.index(self.settings.theme) if self.settings.theme in VALID_THEMES else 0
@@ -922,6 +997,7 @@ class MainWindow(QMainWindow):
             self.splitter.setSizes(self.settings.splitter_sizes)
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        self.bigdata_view.shutdown()
         self._watch_timer.stop()
         if self._watch_worker is not None and self._watch_worker.isRunning():
             self._watch_worker.wait(1000)

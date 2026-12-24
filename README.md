@@ -4,6 +4,14 @@ Fast, modern, offline full-text document search powered by a **native Rust accel
 
 Point it at your folders and search in milliseconds. Docsift indexes `.pdf`, `.docx`, `.pptx`, `.xlsx`, `.odt`, `.epub`, `.md`, `.txt`, code files (`.py`, `.js`, `.ts`, `.html`, `.css`, `.sql`, etc.), and structured data (`.json`, `.yaml`, `.toml`, `.csv`, `.tsv`). Nothing leaves your machine — 100% offline, zero cloud, zero telemetry.
 
+## What's New in v0.6.0 — Big Data / Multi-GB Database Explorer
+
+- **Massive Database & Big-File Mode (`Big Data / DB`, `Ctrl+2`) powered by Rust (`bigdata.rs`)**:
+  - **Open 2 GB – 50+ GB files in milliseconds** (`~0.7 ms` quick open; `107 ms` for 9 files / 15.6 GB) with constant RAM via a sliding-window virtual `QTableView`
+  - **Persistent Sparse Line-Offset Index (`.didx`)**: Jump directly to row #10,000,000+ in `< 1 ms`
+  - **Multi-Core Parallel Search across Single or Multiple Multi-GB Databases**: Supports global search, column scoping (`FULL_NAME:افسانه`), exclusions (`-draft`), `OR`, numeric/date comparisons (`AGE>30`), regex mode, Persian/Arabic unification, and legacy Windows-1256 encoding
+  - **Record Inspector Drawer**: Inspect wide 15–50+ column rows vertically with one-click Copy Value / Copy JSON and export filtered hits to CSV or JSON
+
 ## What's New in v0.5.0
 
 - **Native Rust Core (`rust/docsift_core`)**:

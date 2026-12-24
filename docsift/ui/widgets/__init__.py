@@ -1,3 +1,4 @@
+from .bigdata_view import BigDataView
 from .empty_state import EmptyState
 from .filter_bar import FilterBar
 from .folders_dialog import FoldersDialog, SettingsDialog
@@ -9,6 +10,7 @@ from .sidebar import Sidebar
 from .status_widget import StatusWidget
 
 __all__ = [
+    "BigDataView",
     "DuplicatesDialog",
     "EmptyState",
     "FailedFilesDialog",

@@ -365,6 +365,33 @@ QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; color:
 
 QDialogButtonBox QPushButton { min-width: 80px; }
 QMessageBox QLabel { padding: 4px; }
+
+QTableView {
+    background: $surface;
+    alternate-background-color: $surface_alt;
+    color: $text;
+    gridline-color: $border;
+    border: 1px solid $border;
+    border-radius: 10px;
+    selection-background-color: $accent_soft;
+    selection-color: $text;
+}
+QTableView::item { padding: 4px 8px; }
+QHeaderView::section {
+    background: $surface_alt;
+    color: $text_muted;
+    border: none;
+    border-right: 1px solid $border;
+    border-bottom: 1px solid $border;
+    padding: 6px 10px;
+    font-weight: 600;
+}
+QTableCornerButton::section {
+    background: $surface_alt;
+    border: none;
+    border-right: 1px solid $border;
+    border-bottom: 1px solid $border;
+}
 """)
 
 

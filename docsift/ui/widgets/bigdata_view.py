@@ -1,0 +1,960 @@
+"""Big Data / Multi-GB Database Explorer powered by Rust `docsift_core`."""
+from __future__ import annotations
+
+import csv
+import io
+import json
+from collections import OrderedDict
+from pathlib import Path
+
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QAction, QContextMenuEvent, QKeyEvent
+from PySide6.QtWidgets import (
+    QAbstractItemView, QApplication, QComboBox, QFileDialog, QFrame, QHBoxLayout,
+    QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QMessageBox,
+    QProgressBar, QPushButton, QSplitter, QStackedWidget, QTableView, QTableWidget,
+    QTableWidgetItem, QToolButton, QVBoxLayout, QWidget,
+)
+
+from ...bigdata import (
+    BIGDATA_EXTENSIONS, BigFileMeta, BigSearchHit, BigSearchResponse,
+    big_index_progress, cancel_big_index, cancel_big_search, open_big_file,
+    read_big_rows, search_big_files,
+)
+from ...i18n import tr
+from ...utils import human_size
+from .. import icons, theme
+
+PAGE_SIZE = 256
+MAX_CACHED_PAGES = 16
+
+
+class BigTableModel(QAbstractTableModel):
+    """Virtual sliding-window table model for multi-GB CSV/TSV/JSONL/Log files in constant RAM."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._meta: BigFileMeta | None = None
+        self._pages: OrderedDict[int, list[list[str]]] = OrderedDict()
+
+    def set_meta(self, meta: BigFileMeta | None) -> None:
+        self.beginResetModel()
+        self._meta = meta
+        self._pages.clear()
+        self.endResetModel()
+
+    def update_row_count(self, meta: BigFileMeta) -> None:
+        self.beginResetModel()
+        self._meta = meta
+        self._pages.clear()
+        self.endResetModel()
+
+    def meta(self) -> BigFileMeta | None:
+        return self._meta
+
+    def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:
+        if parent.isValid() or self._meta is None:
+            return 0
+        return min(self._meta.total_rows, 2_000_000_000)
+
+    def columnCount(self, parent: QModelIndex = QModelIndex()) -> int:
+        if parent.isValid() or self._meta is None:
+            return 0
+        return len(self._meta.headers)
+
+    def _get_page(self, page_idx: int) -> list[list[str]]:
+        if page_idx in self._pages:
+            self._pages.move_to_end(page_idx)
+            return self._pages[page_idx]
+        if self._meta is None:
+            return []
+        try:
+            rows = read_big_rows(self._meta.path, page_idx * PAGE_SIZE, PAGE_SIZE)
+            parsed = [cells for _rnum, cells in rows]
+        except Exception:
+            parsed = []
+        self._pages[page_idx] = parsed
+        while len(self._pages) > MAX_CACHED_PAGES:
+            self._pages.popitem(last=False)
+        return parsed
+
+    def row_cells(self, row: int) -> list[str]:
+        page = self._get_page(row // PAGE_SIZE)
+        local = row % PAGE_SIZE
+        return page[local] if 0 <= local < len(page) else []
+
+    def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole):
+        if not index.isValid() or self._meta is None:
+            return None
+        if role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole):
+            cells = self.row_cells(index.row())
+            col = index.column()
+            return cells[col] if col < len(cells) else ""
+        return None
+
+    def headerData(self, section: int, orientation: Qt.Orientation, role: int = Qt.ItemDataRole.DisplayRole):
+        if role != Qt.ItemDataRole.DisplayRole or self._meta is None:
+            return None
+        if orientation == Qt.Orientation.Horizontal:
+            return self._meta.headers[section] if section < len(self._meta.headers) else f"Col {section + 1}"
+        return f"{section + 1:,}"
+
+
+class BigSearchModel(QAbstractTableModel):
+    """Table model displaying parallel search hits across one or many massive database files."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._hits: list[BigSearchHit] = []
+        self._headers: list[str] = []
+        self._multi_file = False
+
+    def set_results(self, hits: list[BigSearchHit], headers: list[str], multi_file: bool) -> None:
+        self.beginResetModel()
+        self._hits = hits
+        self._headers = headers
+        self._multi_file = multi_file
+        self.endResetModel()
+
+    def clear(self) -> None:
+        self.set_results([], [], False)
+
+    def hit_at(self, row: int) -> BigSearchHit | None:
+        return self._hits[row] if 0 <= row < len(self._hits) else None
+
+    def headers(self) -> list[str]:
+        return self._headers
+
+    def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:
+        return 0 if parent.isValid() else len(self._hits)
+
+    def columnCount(self, parent: QModelIndex = QModelIndex()) -> int:
+        if parent.isValid() or not self._headers:
+            return 0
+        prefix = 2 if self._multi_file else 1
+        return prefix + len(self._headers)
+
+    def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole):
+        if not index.isValid() or role not in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole):
+            return None
+        hit = self._hits[index.row()]
+        col = index.column()
+        if self._multi_file:
+            if col == 0:
+                return hit.file_name
+            if col == 1:
+                return f"{hit.row_number + 1:,}"
+            cidx = col - 2
+        else:
+            if col == 0:
+                return f"{hit.row_number + 1:,}"
+            cidx = col - 1
+        return hit.cells[cidx] if cidx < len(hit.cells) else ""
+
+    def headerData(self, section: int, orientation: Qt.Orientation, role: int = Qt.ItemDataRole.DisplayRole):
+        if role != Qt.ItemDataRole.DisplayRole:
+            return None
+        if orientation == Qt.Orientation.Vertical:
+            return f"{section + 1:,}"
+        if self._multi_file:
+            if section == 0:
+                return "File"
+            if section == 1:
+                return "Row #"
+            idx = section - 2
+        else:
+            if section == 0:
+                return "Row #"
+            idx = section - 1
+        return self._headers[idx] if idx < len(self._headers) else ""
+
+
+class _BigIndexWorker(QThread):
+    completed = Signal(object)  # BigFileMeta
+    failed = Signal(str)
+
+    def __init__(self, path: str, parent=None) -> None:
+        super().__init__(parent)
+        self.path = path
+
+    def run(self) -> None:
+        try:
+            meta = open_big_file(self.path, build_full=True)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+            return
+        self.completed.emit(meta)
+
+
+class _BigSearchWorker(QThread):
+    completed = Signal(object)  # BigSearchResponse
+    failed = Signal(str)
+
+    def __init__(
+        self, paths: list[str], query: str, col: str,
+        case: bool, whole: bool, regex: bool, max_results: int, parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.paths = paths
+        self.query = query
+        self.col = col
+        self.case = case
+        self.whole = whole
+        self.regex = regex
+        self.max_results = max_results
+
+    def run(self) -> None:
+        try:
+            resp = search_big_files(
+                self.paths, self.query, col_filter=self.col,
+                case_sensitive=self.case, whole_word=self.whole,
+                regex_mode=self.regex, max_results=self.max_results,
+            )
+        except Exception as exc:
+            self.failed.emit(str(exc))
+            return
+        self.completed.emit(resp)
+
+
+class _DataTableView(QTableView):
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setAlternatingRowColors(True)
+        self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.setWordWrap(False)
+        self.verticalHeader().setDefaultSectionSize(28)
+        self.horizontalHeader().setStretchLastSection(True)
+        self.horizontalHeader().setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.key() == Qt.Key.Key_C and event.modifiers() == Qt.KeyboardModifier.ControlModifier:
+            idx = self.currentIndex()
+            if idx.isValid():
+                val = self.model().data(idx, Qt.ItemDataRole.DisplayRole)
+                QApplication.clipboard().setText(str(val or ""))
+                return
+        super().keyPressEvent(event)
+
+
+class BigDataView(QWidget):
+    """Full workspace for browsing and searching multi-GB CSV/TSV/JSONL/Log/SQL databases."""
+
+    paths_changed = Signal(list)
+
+    def __init__(self, initial_paths: list[str] | None = None, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._files: dict[str, BigFileMeta] = {}
+        self._active_path: str | None = None
+        self._last_search: BigSearchResponse | None = None
+        self._mode = "browse"  # "browse" | "search"
+        self._index_worker: _BigIndexWorker | None = None
+        self._search_worker: _BigSearchWorker | None = None
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(10)
+
+        # -- Top Search & Action Bar --
+        top_frame = QFrame(self)
+        top_frame.setObjectName("searchFrame")
+        top_lay = QHBoxLayout(top_frame)
+        top_lay.setContentsMargins(10, 4, 8, 4)
+        top_lay.setSpacing(6)
+
+        self.search_icon = QLabel(top_frame)
+        self.search_icon.setFixedSize(18, 18)
+
+        self.search_input = QLineEdit(top_frame)
+        self.search_input.setObjectName("searchField")
+        self.search_input.setPlaceholderText(tr("bd_search_placeholder"))
+        self.search_input.setClearButtonEnabled(True)
+        self.search_input.returnPressed.connect(self.run_search)
+
+        self.col_combo = QComboBox(top_frame)
+        self.col_combo.addItem(tr("bd_all_columns"), "")
+        self.col_combo.setMinimumWidth(130)
+
+        self.case_btn = QToolButton(top_frame)
+        self.case_btn.setText("Aa")
+        self.case_btn.setCheckable(True)
+        self.case_btn.setProperty("mode", True)
+        self.case_btn.setToolTip(tr("mode_case"))
+
+        self.word_btn = QToolButton(top_frame)
+        self.word_btn.setText(r"\b")
+        self.word_btn.setCheckable(True)
+        self.word_btn.setProperty("mode", True)
+        self.word_btn.setToolTip(tr("mode_whole_word"))
+
+        self.regex_btn = QToolButton(top_frame)
+        self.regex_btn.setText(".*")
+        self.regex_btn.setCheckable(True)
+        self.regex_btn.setProperty("mode", True)
+        self.regex_btn.setToolTip(tr("mode_regex"))
+
+        self.limit_combo = QComboBox(top_frame)
+        for lim in (500, 2000, 10000, 50000):
+            self.limit_combo.addItem(f"Max {lim:,}", lim)
+
+        self.search_btn = QPushButton(tr("bd_search_btn"), top_frame)
+        self.search_btn.setProperty("primary", True)
+        self.search_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.search_btn.clicked.connect(self.run_search)
+
+        self.cancel_search_btn = QPushButton(tr("cancel"), top_frame)
+        self.cancel_search_btn.setProperty("danger", True)
+        self.cancel_search_btn.setVisible(False)
+        self.cancel_search_btn.clicked.connect(cancel_big_search)
+
+        self.browse_btn = QPushButton(tr("bd_back_browse"), top_frame)
+        self.browse_btn.setVisible(False)
+        self.browse_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.browse_btn.clicked.connect(self._switch_to_browse)
+
+        self.goto_input = QLineEdit(top_frame)
+        self.goto_input.setPlaceholderText(tr("bd_goto_row"))
+        self.goto_input.setToolTip(tr("bd_goto_tooltip"))
+        self.goto_input.setFixedWidth(95)
+        self.goto_input.returnPressed.connect(self._jump_to_row_input)
+
+        self.export_btn = QPushButton(tr("bd_export_btn"), top_frame)
+        self.export_btn.setVisible(False)
+        self.export_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.export_btn.clicked.connect(self.export_hits)
+
+        for w in (self.search_icon, self.search_input):
+            top_lay.addWidget(w, 1 if w is self.search_input else 0)
+        for w in (
+            self.col_combo, self.case_btn, self.word_btn, self.regex_btn,
+            self.limit_combo, self.search_btn, self.cancel_search_btn,
+            self.browse_btn, self.goto_input, self.export_btn,
+        ):
+            top_lay.addWidget(w)
+
+        # -- Main 3-Pane Splitter: [Left DB Files & Columns | Center Grid | Right Record Inspector] --
+        splitter = QSplitter(Qt.Orientation.Horizontal, self)
+
+        # Left Panel
+        left_card = QFrame(self)
+        left_card.setProperty("card", True)
+        left_card.setMinimumWidth(220)
+        left_card.setMaximumWidth(340)
+        llay = QVBoxLayout(left_card)
+        llay.setContentsMargins(10, 10, 10, 10)
+        llay.setSpacing(8)
+
+        open_row = QHBoxLayout()
+        open_row.setSpacing(6)
+        self.open_files_btn = QPushButton(tr("bd_open_files"), left_card)
+        self.open_files_btn.setProperty("primary", True)
+        self.open_files_btn.clicked.connect(self.choose_files)
+        self.open_folder_btn = QPushButton(tr("bd_open_folder"), left_card)
+        self.open_folder_btn.clicked.connect(self.choose_folder)
+        for b in (self.open_files_btn, self.open_folder_btn):
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            open_row.addWidget(b)
+
+        files_hdr = QHBoxLayout()
+        self.files_lbl = QLabel(tr("bd_files_heading"), left_card)
+        self.files_lbl.setProperty("role", "section")
+        self.sel_all_btn = QPushButton(tr("bd_select_all"), left_card)
+        self.sel_all_btn.setProperty("flat", True)
+        self.sel_all_btn.clicked.connect(lambda: self._check_all_files(True))
+        self.sel_none_btn = QPushButton(tr("bd_select_none"), left_card)
+        self.sel_none_btn.setProperty("flat", True)
+        self.sel_none_btn.clicked.connect(lambda: self._check_all_files(False))
+        self.clear_files_btn = QPushButton(tr("bd_clear_files"), left_card)
+        self.clear_files_btn.setProperty("flat", True)
+        self.clear_files_btn.clicked.connect(self._clear_files)
+        files_hdr.addWidget(self.files_lbl, 1)
+        files_hdr.addWidget(self.sel_all_btn)
+        files_hdr.addWidget(self.sel_none_btn)
+        files_hdr.addWidget(self.clear_files_btn)
+
+        self.files_list = QListWidget(left_card)
+        self.files_list.currentItemChanged.connect(self._on_file_selected)
+
+        self.cols_lbl = QLabel(tr("bd_columns_heading"), left_card)
+        self.cols_lbl.setProperty("role", "section")
+        self.cols_list = QListWidget(left_card)
+        self.cols_list.itemDoubleClicked.connect(self._on_column_double_clicked)
+
+        llay.addLayout(open_row)
+        llay.addLayout(files_hdr)
+        llay.addWidget(self.files_list, 3)
+        llay.addWidget(self.cols_lbl)
+        llay.addWidget(self.cols_list, 2)
+
+        # Center Panel (Empty state + Browse Table + Search Results Table)
+        center_card = QFrame(self)
+        center_card.setProperty("card", True)
+        clay = QVBoxLayout(center_card)
+        clay.setContentsMargins(10, 10, 10, 10)
+        clay.setSpacing(6)
+
+        status_row = QHBoxLayout()
+        self.status_lbl = QLabel("", center_card)
+        self.status_lbl.setProperty("role", "muted")
+        self.idx_bar = QProgressBar(center_card)
+        self.idx_bar.setFixedWidth(180)
+        self.idx_bar.setVisible(False)
+        self.idx_cancel_btn = QPushButton(tr("cancel"), center_card)
+        self.idx_cancel_btn.setProperty("flat", True)
+        self.idx_cancel_btn.setVisible(False)
+        self.idx_cancel_btn.clicked.connect(cancel_big_index)
+        status_row.addWidget(self.status_lbl, 1)
+        status_row.addWidget(self.idx_bar)
+        status_row.addWidget(self.idx_cancel_btn)
+
+        self.table_stack = QStackedWidget(center_card)
+
+        # Empty page
+        empty_w = QWidget(center_card)
+        elay = QVBoxLayout(empty_w)
+        elay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        elay.setSpacing(10)
+        self.empty_icon = QLabel(empty_w)
+        self.empty_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_title = QLabel(tr("bd_empty_title"), empty_w)
+        self.empty_title.setProperty("role", "empty-title")
+        self.empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_sub = QLabel(tr("bd_empty_subtitle"), empty_w)
+        self.empty_sub.setProperty("role", "muted")
+        self.empty_sub.setWordWrap(True)
+        self.empty_sub.setMaximumWidth(460)
+        self.empty_sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        elay.addWidget(self.empty_icon)
+        elay.addWidget(self.empty_title)
+        elay.addWidget(self.empty_sub)
+
+        self.browse_model = BigTableModel(self)
+        self.browse_table = _DataTableView(center_card)
+        self.browse_table.setModel(self.browse_model)
+        self.browse_table.selectionModel().currentRowChanged.connect(self._on_browse_row_changed)
+        self.browse_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.browse_table.customContextMenuRequested.connect(self._browse_context_menu)
+
+        self.search_model = BigSearchModel(self)
+        self.search_table = _DataTableView(center_card)
+        self.search_table.setModel(self.search_model)
+        self.search_table.selectionModel().currentRowChanged.connect(self._on_search_row_changed)
+        self.search_table.doubleClicked.connect(self._on_search_double_clicked)
+        self.search_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.search_table.customContextMenuRequested.connect(self._search_context_menu)
+
+        self.table_stack.addWidget(empty_w)
+        self.table_stack.addWidget(self.browse_table)
+        self.table_stack.addWidget(self.search_table)
+
+        clay.addLayout(status_row)
+        clay.addWidget(self.table_stack, 1)
+
+        # Right Panel (Record Inspector)
+        right_card = QFrame(self)
+        right_card.setProperty("card", True)
+        right_card.setMinimumWidth(250)
+        right_card.setMaximumWidth(420)
+        rlay = QVBoxLayout(right_card)
+        rlay.setContentsMargins(10, 10, 10, 10)
+        rlay.setSpacing(8)
+
+        insp_hdr = QHBoxLayout()
+        self.insp_title = QLabel(tr("bd_inspector_heading"), right_card)
+        self.insp_title.setProperty("role", "heading")
+        self.copy_json_btn = QPushButton(tr("bd_copy_row_json"), right_card)
+        self.copy_json_btn.setProperty("flat", True)
+        self.copy_json_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.copy_json_btn.clicked.connect(self._copy_inspector_json)
+        insp_hdr.addWidget(self.insp_title, 1)
+        insp_hdr.addWidget(self.copy_json_btn)
+
+        self.insp_sub = QLabel(tr("bd_inspector_hint"), right_card)
+        self.insp_sub.setProperty("role", "muted")
+        self.insp_sub.setWordWrap(True)
+
+        self.inspector = QTableWidget(0, 2, right_card)
+        self.inspector.setHorizontalHeaderLabels(["Field", "Value"])
+        self.inspector.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        self.inspector.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.inspector.verticalHeader().setVisible(False)
+        self.inspector.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.inspector.setAlternatingRowColors(True)
+        self.inspector.setWordWrap(True)
+        self.inspector.cellDoubleClicked.connect(self._copy_inspector_cell)
+
+        rlay.addLayout(insp_hdr)
+        rlay.addWidget(self.insp_sub)
+        rlay.addWidget(self.inspector, 1)
+
+        splitter.addWidget(left_card)
+        splitter.addWidget(center_card)
+        splitter.addWidget(right_card)
+        splitter.setSizes([255, 760, 305])
+
+        root.addWidget(top_frame)
+        root.addWidget(splitter, 1)
+
+        self._idx_poll = QTimer(self)
+        self._idx_poll.setInterval(150)
+        self._idx_poll.timeout.connect(self._poll_index_progress)
+
+        self._current_record: tuple[list[str], list[str]] | None = None
+        self.refresh_theme()
+
+        if initial_paths:
+            QTimer.singleShot(100, lambda: self.add_paths(initial_paths))
+
+    def refresh_theme(self) -> None:
+        pal = theme.current()
+        self.search_icon.setPixmap(icons.pixmap("search", pal.text_muted, 17))
+        self.empty_icon.setPixmap(icons.pixmap("database", pal.accent, 44))
+
+    def retranslate_ui(self) -> None:
+        self.search_input.setPlaceholderText(tr("bd_search_placeholder"))
+        self.col_combo.setItemText(0, tr("bd_all_columns"))
+        self.case_btn.setToolTip(tr("mode_case"))
+        self.word_btn.setToolTip(tr("mode_whole_word"))
+        self.regex_btn.setToolTip(tr("mode_regex"))
+        self.search_btn.setText(tr("bd_search_btn"))
+        self.cancel_search_btn.setText(tr("cancel"))
+        self.browse_btn.setText(tr("bd_back_browse"))
+        self.goto_input.setPlaceholderText(tr("bd_goto_row"))
+        self.goto_input.setToolTip(tr("bd_goto_tooltip"))
+        self.export_btn.setText(tr("bd_export_btn"))
+        self.open_files_btn.setText(tr("bd_open_files"))
+        self.open_folder_btn.setText(tr("bd_open_folder"))
+        self.files_lbl.setText(tr("bd_files_heading"))
+        self.cols_lbl.setText(tr("bd_columns_heading"))
+        self.sel_all_btn.setText(tr("bd_select_all"))
+        self.sel_none_btn.setText(tr("bd_select_none"))
+        self.clear_files_btn.setText(tr("bd_clear_files"))
+        self.insp_title.setText(tr("bd_inspector_heading"))
+        self.copy_json_btn.setText(tr("bd_copy_row_json"))
+        self.empty_title.setText(tr("bd_empty_title"))
+        self.empty_sub.setText(tr("bd_empty_subtitle"))
+
+    # -- file management -----------------------------------------------------
+
+    def choose_files(self) -> None:
+        files, _ = QFileDialog.getOpenFileNames(
+            self, tr("bd_choose_files"), "",
+            "Databases & Logs (*.csv *.tsv *.jsonl *.ndjson *.log *.sql *.txt);;All Files (*)",
+        )
+        if files:
+            self.add_paths(files)
+
+    def choose_folder(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, tr("bd_choose_folder"))
+        if folder:
+            self.add_paths([folder])
+
+    def add_paths(self, paths_in: list[str]) -> None:
+        candidates: list[str] = []
+        for raw in paths_in:
+            p = Path(raw)
+            if p.is_dir():
+                for child in sorted(p.iterdir()):
+                    if child.is_file() and child.suffix.lower() in BIGDATA_EXTENSIONS:
+                        candidates.append(str(child))
+            elif p.is_file():
+                candidates.append(str(p))
+
+        added = False
+        for c in candidates:
+            if c in self._files:
+                continue
+            try:
+                meta = open_big_file(c, build_full=False)
+            except Exception as exc:
+                QMessageBox.warning(self, tr("error_prefix"), f"{Path(c).name}: {exc}")
+                continue
+            self._files[c] = meta
+            item = QListWidgetItem(self._format_file_label(meta))
+            item.setData(Qt.ItemDataRole.UserRole, c)
+            item.setToolTip(c)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Checked)
+            self.files_list.addItem(item)
+            added = True
+
+        if added:
+            self.paths_changed.emit(list(self._files.keys()))
+            if self.files_list.currentRow() < 0 and self.files_list.count() > 0:
+                self.files_list.setCurrentRow(0)
+
+    def _clear_files(self) -> None:
+        cancel_big_index()
+        cancel_big_search()
+        self._files.clear()
+        self._active_path = None
+        self.files_list.clear()
+        self.cols_list.clear()
+        self.browse_model.set_meta(None)
+        self.search_model.clear()
+        self.table_stack.setCurrentIndex(0)
+        self.status_lbl.setText("")
+        self.paths_changed.emit([])
+
+    @staticmethod
+    def _format_file_label(meta: BigFileMeta) -> str:
+        prefix = "" if meta.fully_indexed else "~"
+        return f"{meta.name}  ({human_size(meta.file_size)} · {prefix}{meta.total_rows:,} rows)"
+
+    def _check_all_files(self, checked: bool) -> None:
+        state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+        for i in range(self.files_list.count()):
+            self.files_list.item(i).setCheckState(state)
+
+    def _checked_paths(self) -> list[str]:
+        res = []
+        for i in range(self.files_list.count()):
+            it = self.files_list.item(i)
+            if it.checkState() == Qt.CheckState.Checked:
+                res.append(it.data(Qt.ItemDataRole.UserRole))
+        if not res and self._active_path:
+            res.append(self._active_path)
+        return res
+
+    def _on_file_selected(self, current: QListWidgetItem | None, _prev) -> None:
+        if current is None:
+            return
+        path = current.data(Qt.ItemDataRole.UserRole)
+        self._active_path = path
+        meta = self._files.get(path)
+        if meta is None:
+            return
+
+        self._populate_columns(meta.headers)
+        self.browse_model.set_meta(meta)
+        self._resize_table_columns(self.browse_table, len(meta.headers))
+        self._switch_to_browse()
+        self._update_browse_status(meta)
+
+        if not meta.fully_indexed:
+            self._start_bg_index(path)
+
+    def _populate_columns(self, headers: list[str]) -> None:
+        self.cols_list.clear()
+        self.col_combo.blockSignals(True)
+        self.col_combo.clear()
+        self.col_combo.addItem(tr("bd_all_columns"), "")
+        for h in headers:
+            self.cols_list.addItem(h)
+            self.col_combo.addItem(h, h)
+        self.col_combo.blockSignals(False)
+
+    def _on_column_double_clicked(self, item: QListWidgetItem) -> None:
+        col = item.text()
+        cur = self.search_input.text().strip()
+        prefix = f"{col}:"
+        if prefix not in cur:
+            self.search_input.setText(f"{cur} {prefix}".strip() if cur else prefix)
+        self.search_input.setFocus()
+
+    def _resize_table_columns(self, table: QTableView, col_count: int) -> None:
+        hdr = table.horizontalHeader()
+        for c in range(min(col_count, 30)):
+            hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.Interactive)
+            table.setColumnWidth(c, 155)
+
+    def _update_browse_status(self, meta: BigFileMeta) -> None:
+        prefix = "" if meta.fully_indexed else "~"
+        self.status_lbl.setText(tr(
+            "bd_browse_status",
+            name=meta.name,
+            rows=f"{prefix}{meta.total_rows:,}",
+            size=human_size(meta.file_size),
+            cols=len(meta.headers),
+        ))
+
+    # -- background sparse indexing ------------------------------------------
+
+    def _start_bg_index(self, path: str) -> None:
+        if self._index_worker is not None and self._index_worker.isRunning():
+            cancel_big_index()
+            self._index_worker.wait(1000)
+        self._index_worker = _BigIndexWorker(path, parent=self)
+        self._index_worker.completed.connect(self._on_index_done)
+        self._index_worker.failed.connect(self._on_index_failed)
+        self.idx_bar.setRange(0, 100)
+        self.idx_bar.setValue(0)
+        self.idx_bar.setVisible(True)
+        self.idx_cancel_btn.setVisible(True)
+        self._idx_poll.start()
+        self._index_worker.start()
+
+    def _poll_index_progress(self) -> None:
+        done, total, rows = big_index_progress()
+        if total > 0:
+            pct = int((done * 100) / total)
+            self.idx_bar.setValue(min(100, pct))
+            name = Path(self._index_worker.path).name if self._index_worker else ""
+            self.status_lbl.setText(tr(
+                "bd_indexing_status",
+                name=name, done=human_size(done), total=human_size(total), rows=f"{rows:,}",
+            ))
+
+    def _on_index_done(self, meta: BigFileMeta) -> None:
+        self._idx_poll.stop()
+        self.idx_bar.setVisible(False)
+        self.idx_cancel_btn.setVisible(False)
+        self._files[meta.path] = meta
+        for i in range(self.files_list.count()):
+            it = self.files_list.item(i)
+            if it.data(Qt.ItemDataRole.UserRole) == meta.path:
+                it.setText(self._format_file_label(meta))
+                break
+        if self._active_path == meta.path:
+            self.browse_model.update_row_count(meta)
+            if self._mode == "browse":
+                self._update_browse_status(meta)
+
+    def _on_index_failed(self, msg: str) -> None:
+        self._idx_poll.stop()
+        self.idx_bar.setVisible(False)
+        self.idx_cancel_btn.setVisible(False)
+        if msg != "cancelled":
+            self.status_lbl.setText(f"{tr('error_prefix')}: {msg}")
+
+    # -- navigation & search -------------------------------------------------
+
+    def _switch_to_browse(self) -> None:
+        self._mode = "browse"
+        self.browse_btn.setVisible(False)
+        self.export_btn.setVisible(False)
+        if self._active_path and self._active_path in self._files:
+            self.table_stack.setCurrentWidget(self.browse_table)
+            self._update_browse_status(self._files[self._active_path])
+        else:
+            self.table_stack.setCurrentIndex(0)
+
+    def _jump_to_row_input(self) -> None:
+        txt = self.goto_input.text().strip().replace(",", "")
+        if not txt.isdigit() or self._active_path is None:
+            return
+        row_idx = max(0, int(txt) - 1)
+        self.jump_to_row(row_idx)
+
+    def jump_to_row(self, row_idx: int) -> None:
+        self._switch_to_browse()
+        total = self.browse_model.rowCount()
+        if total == 0:
+            return
+        clamped = min(max(0, row_idx), total - 1)
+        idx = self.browse_model.index(clamped, 0)
+        self.browse_table.scrollTo(idx, QAbstractItemView.ScrollHint.PositionAtCenter)
+        self.browse_table.setCurrentIndex(idx)
+
+    def run_search(self) -> None:
+        query = self.search_input.text().strip()
+        if not query:
+            self._switch_to_browse()
+            return
+        targets = self._checked_paths()
+        if not targets:
+            return
+        if self._search_worker is not None and self._search_worker.isRunning():
+            cancel_big_search()
+            self._search_worker.wait(1000)
+
+        self.search_btn.setEnabled(False)
+        self.cancel_search_btn.setVisible(True)
+        self.status_lbl.setText(tr("bd_searching"))
+        self._search_worker = _BigSearchWorker(
+            targets,
+            query,
+            self.col_combo.currentData() or "",
+            self.case_btn.isChecked(),
+            self.word_btn.isChecked(),
+            self.regex_btn.isChecked(),
+            self.limit_combo.currentData() or 500,
+            parent=self,
+        )
+        self._search_worker.completed.connect(self._on_search_done)
+        self._search_worker.failed.connect(self._on_search_failed)
+        self._search_worker.start()
+
+    def _on_search_done(self, resp: BigSearchResponse) -> None:
+        self.search_btn.setEnabled(True)
+        self.cancel_search_btn.setVisible(False)
+        self._last_search = resp
+        self._mode = "search"
+
+        active_meta = self._files.get(self._active_path) if self._active_path else None
+        headers = active_meta.headers if active_meta else []
+        if not headers and resp.hits:
+            first_meta = self._files.get(resp.hits[0].file_path)
+            if first_meta:
+                headers = first_meta.headers
+            else:
+                headers = [f"Col {i + 1}" for i in range(len(resp.hits[0].cells))]
+
+        multi = len(self._checked_paths()) > 1
+        self.search_model.set_results(resp.hits, headers, multi)
+        self._resize_table_columns(self.search_table, len(headers) + (2 if multi else 1))
+        self.table_stack.setCurrentWidget(self.search_table)
+        self.browse_btn.setVisible(True)
+        self.export_btn.setVisible(bool(resp.hits))
+
+        hits_txt = f"{len(resp.hits):,}+" if resp.truncated else f"{len(resp.hits):,}"
+        self.status_lbl.setText(tr(
+            "bd_search_status",
+            hits=hits_txt,
+            elapsed=f"{resp.elapsed_ms:.1f}",
+            scanned=human_size(resp.bytes_scanned),
+        ))
+        if resp.hits:
+            self.search_table.selectRow(0)
+
+    def _on_search_failed(self, msg: str) -> None:
+        self.search_btn.setEnabled(True)
+        self.cancel_search_btn.setVisible(False)
+        self.status_lbl.setText(f"{tr('error_prefix')}: {msg}")
+
+    # -- record inspector & context menus ------------------------------------
+
+    def _on_browse_row_changed(self, current: QModelIndex, _prev) -> None:
+        if not current.isValid() or self._active_path not in self._files:
+            return
+        meta = self._files[self._active_path]
+        cells = self.browse_model.row_cells(current.row())
+        self._show_record(meta.headers, cells, f"{meta.name} · Row {current.row() + 1:,}")
+
+    def _on_search_row_changed(self, current: QModelIndex, _prev) -> None:
+        if not current.isValid():
+            return
+        hit = self.search_model.hit_at(current.row())
+        if hit is None:
+            return
+        meta = self._files.get(hit.file_path)
+        headers = meta.headers if meta else self.search_model.headers()
+        self._show_record(headers, hit.cells, f"{hit.file_name} · Row {hit.row_number + 1:,}")
+
+    def _on_search_double_clicked(self, index: QModelIndex) -> None:
+        hit = self.search_model.hit_at(index.row())
+        if hit is None:
+            return
+        if hit.file_path != self._active_path:
+            for i in range(self.files_list.count()):
+                it = self.files_list.item(i)
+                if it.data(Qt.ItemDataRole.UserRole) == hit.file_path:
+                    self.files_list.setCurrentItem(it)
+                    break
+        self.jump_to_row(hit.row_number)
+
+    def _show_record(self, headers: list[str], cells: list[str], subtitle: str) -> None:
+        self._current_record = (headers, cells)
+        self.insp_sub.setText(subtitle)
+        self.inspector.setRowCount(len(headers))
+        for r, h in enumerate(headers):
+            val = cells[r] if r < len(cells) else ""
+            f_item = QTableWidgetItem(h)
+            v_item = QTableWidgetItem(val)
+            v_item.setToolTip(val)
+            self.inspector.setItem(r, 0, f_item)
+            self.inspector.setItem(r, 1, v_item)
+        self.inspector.resizeRowsToContents()
+
+    def _copy_inspector_cell(self, row: int, col: int) -> None:
+        it = self.inspector.item(row, col)
+        if it:
+            QApplication.clipboard().setText(it.text())
+
+    def _copy_inspector_json(self) -> None:
+        if not self._current_record:
+            return
+        headers, cells = self._current_record
+        obj = {h: (cells[i] if i < len(cells) else "") for i, h in enumerate(headers)}
+        QApplication.clipboard().setText(json.dumps(obj, indent=2, ensure_ascii=False))
+
+    def _browse_context_menu(self, pos) -> None:
+        idx = self.browse_table.indexAt(pos)
+        if not idx.isValid() or self._active_path not in self._files:
+            return
+        meta = self._files[self._active_path]
+        cells = self.browse_model.row_cells(idx.row())
+        cell_val = cells[idx.column()] if idx.column() < len(cells) else ""
+        self._exec_row_menu(self.browse_table.viewport().mapToGlobal(pos), meta.headers, cells, cell_val, None)
+
+    def _search_context_menu(self, pos) -> None:
+        idx = self.search_table.indexAt(pos)
+        if not idx.isValid():
+            return
+        hit = self.search_model.hit_at(idx.row())
+        if hit is None:
+            return
+        meta = self._files.get(hit.file_path)
+        headers = meta.headers if meta else self.search_model.headers()
+        cell_val = str(self.search_model.data(idx, Qt.ItemDataRole.DisplayRole) or "")
+        self._exec_row_menu(self.search_table.viewport().mapToGlobal(pos), headers, hit.cells, cell_val, hit)
+
+    def _exec_row_menu(self, global_pos, headers: list[str], cells: list[str], cell_val: str, hit: BigSearchHit | None) -> None:
+        menu = QMenu(self)
+        a_cell = QAction(tr("bd_copy_cell"), menu)
+        a_cell.triggered.connect(lambda: QApplication.clipboard().setText(cell_val))
+        menu.addAction(a_cell)
+
+        buf = io.StringIO()
+        csv.writer(buf).writerow(cells)
+        a_csv = QAction(tr("bd_copy_row_csv"), menu)
+        a_csv.triggered.connect(lambda: QApplication.clipboard().setText(buf.getvalue().strip()))
+        menu.addAction(a_csv)
+
+        obj = {h: (cells[i] if i < len(cells) else "") for i, h in enumerate(headers)}
+        a_json = QAction(tr("bd_copy_row_json"), menu)
+        a_json.triggered.connect(lambda: QApplication.clipboard().setText(json.dumps(obj, indent=2, ensure_ascii=False)))
+        menu.addAction(a_json)
+
+        if hit is not None:
+            menu.addSeparator()
+            a_jump = QAction(tr("bd_jump_to_row"), menu)
+            a_jump.triggered.connect(lambda: self._on_search_double_clicked(self.search_table.currentIndex()))
+            menu.addAction(a_jump)
+
+        menu.exec(global_pos)
+
+    def export_hits(self) -> None:
+        if not self._last_search or not self._last_search.hits:
+            return
+        path_str, selected = QFileDialog.getSaveFileName(
+            self, tr("export_dialog_title"), "bigdata_results.csv",
+            "CSV (*.csv);;JSON (*.json)",
+        )
+        if not path_str:
+            return
+        out = Path(path_str)
+        headers = self.search_model.headers()
+        try:
+            if out.suffix.lower() == ".json" or "JSON" in selected:
+                data = [
+                    {
+                        "_file": h.file_name,
+                        "_row": h.row_number + 1,
+                        **{col: (h.cells[i] if i < len(h.cells) else "") for i, col in enumerate(headers)},
+                    }
+                    for h in self._last_search.hits
+                ]
+                out.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+            else:
+                with out.open("w", newline="", encoding="utf-8-sig") as f:
+                    w = csv.writer(f)
+                    w.writerow(["File", "Row #"] + headers)
+                    for h in self._last_search.hits:
+                        w.writerow([h.file_name, h.row_number + 1] + h.cells)
+            QMessageBox.information(
+                self, tr("export_success_title"),
+                tr("export_success_text", count=len(self._last_search.hits)),
+            )
+        except OSError as exc:
+            QMessageBox.warning(self, tr("error_prefix"), str(exc))
+
+    def shutdown(self) -> None:
+        self._idx_poll.stop()
+        cancel_big_index()
+        cancel_big_search()
+        if self._index_worker is not None and self._index_worker.isRunning():
+            self._index_worker.wait(1500)
+        if self._search_worker is not None and self._search_worker.isRunning():
+            self._search_worker.wait(1500)

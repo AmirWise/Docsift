@@ -97,6 +97,7 @@ python -m docsift</pre>
   <section id="architecture" class="card p-6 space-y-4">
     <h2 class="text-xl font-semibold">Architecture</h2>
     <pre class="surface rounded-xl p-4 text-sm mono overflow-x-auto">rust/docsift_core/src/
+├── bigdata.rs      Multi-GB CSV/TSV/JSONL/Log/SQL sparse indexer &amp; multi-core parallel searcher
 ├── text.rs         Unicode presentation-form/ligature folding, Persian normalizer, Damerau-OSA fuzzy, span finder
 ├── scanner.rs      Multi-threaded work-stealing directory scanner
 ├── parsers.rs      Parallel batch text/code/Markdown/RTF/HTML &amp; streaming Office XML extractor
@@ -104,8 +105,9 @@ python -m docsift</pre>
 └── similarity.rs   TF-IDF key terms &amp; fast index signature diffing
 docsift/
 ├── _native.py      Zero-overhead ctypes ABI bridge to docsift_core
+├── bigdata.py      High-level multi-GB database service
 ├── storage/        SQLite FTS5 + WAL + pins + saved searches + duplicate hashes
-└── ui/             3-pane Qt UI: Sidebar, SVG icons, QTextLayout cards, QPlainTextEdit preview, 4 themes</pre>
+└── ui/             Documents 3-pane UI + Big Data / DB virtual explorer &amp; Record Inspector</pre>
   </section>
 
   <footer class="muted text-xs text-center pt-4">MIT licensed · built with Rust, PySide6, and SQLite FTS5</footer>

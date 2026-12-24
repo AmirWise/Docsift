@@ -33,6 +33,7 @@ class Settings:
     update_on_launch: bool = True
     auto_watch: bool = True                  # auto-sync modified folders in background
     show_sidebar: bool = True
+    bigdata_paths: list[str] = field(default_factory=list)
     results_limit: int = 200
     history_limit: int = 30
     worker_threads: int = 0                  # 0 = pick automatically
@@ -60,6 +61,7 @@ class Settings:
             if key in known:
                 setattr(settings, key, value)
         settings.roots = [r for r in settings.roots if isinstance(r, str)]
+        settings.bigdata_paths = [p for p in settings.bigdata_paths if isinstance(p, str)]
         if settings.theme not in VALID_THEMES:
             settings.theme = "dark"
         if settings.language not in ("en", "fa"):

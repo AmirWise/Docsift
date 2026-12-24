@@ -1,3 +1,4 @@
+mod bigdata;
 mod parsers;
 mod query;
 mod scanner;
@@ -606,6 +607,149 @@ pub unsafe extern "C" fn docsift_diff_signatures(ptr: *const u8, len: usize) -> 
     write_u32(&mut out, stale.len() as u32);
     for id in stale {
         out.extend_from_slice(&id.to_le_bytes());
+    }
+    RustBuf::from_vec(out)
+}
+
+// ---------------------------------------------------------------------------
+// Big Data / Multi-GB Database C-ABI Exports
+// ---------------------------------------------------------------------------
+
+#[no_mangle]
+pub extern "C" fn docsift_big_cancel_search() {
+    bigdata::cancel_big_search();
+}
+
+#[no_mangle]
+pub extern "C" fn docsift_big_cancel_index() {
+    bigdata::cancel_big_index();
+}
+
+/// Output packed: u64 bytes_done, u64 bytes_total, u64 rows_done
+#[no_mangle]
+pub extern "C" fn docsift_big_index_progress() -> RustBuf {
+    let (bd, bt, rd) = bigdata::big_index_progress();
+    let mut out = Vec::with_capacity(24);
+    write_u64(&mut out, bd);
+    write_u64(&mut out, bt);
+    write_u64(&mut out, rd);
+    RustBuf::from_vec(out)
+}
+
+/// Input packed: str path, str cache_dir, u8 build_full
+/// Output packed: u8 ok, if ok: [u64 file_size, u64 total_rows, u8 delim, u8 is_jsonl, u8 fully_indexed, u32 n_headers, [str]] else [str err]
+#[no_mangle]
+pub unsafe extern "C" fn docsift_big_open(ptr: *const u8, len: usize) -> RustBuf {
+    let buf = if ptr.is_null() || len == 0 { &[] } else { slice::from_raw_parts(ptr, len) };
+    let mut off = 0usize;
+    let path = read_packed_str(buf, &mut off).unwrap_or("");
+    let cache_dir = read_packed_str(buf, &mut off).unwrap_or("");
+    let build_full = buf.get(off).copied().unwrap_or(0) != 0;
+
+    let res = if build_full {
+        bigdata::build_sparse_index(path, cache_dir)
+    } else {
+        bigdata::open_big_file(path, cache_dir)
+    };
+
+    let mut out = Vec::with_capacity(256);
+    match res {
+        Ok(idx) => {
+            out.push(1);
+            write_u64(&mut out, idx.file_size);
+            write_u64(&mut out, idx.total_rows);
+            out.push(idx.delimiter);
+            out.push(u8::from(idx.is_jsonl));
+            out.push(u8::from(idx.fully_indexed));
+            write_u32(&mut out, idx.headers.len() as u32);
+            for h in &idx.headers {
+                write_str(&mut out, h);
+            }
+        }
+        Err(err) => {
+            out.push(0);
+            write_str(&mut out, &err);
+        }
+    }
+    RustBuf::from_vec(out)
+}
+
+/// Read rows from opened big file.
+/// Output packed: u8 ok, if ok: [u32 n_rows, [u64 row_num, u32 n_cells, [str]]] else [str err]
+#[no_mangle]
+pub unsafe extern "C" fn docsift_big_read_rows(
+    ptr: *const u8,
+    len: usize,
+    start_row: u64,
+    count: usize,
+) -> RustBuf {
+    let path = read_str(ptr, len);
+    let mut out = Vec::with_capacity(count * 128 + 16);
+    match bigdata::read_big_rows(path, start_row, count) {
+        Ok(rows) => {
+            out.push(1);
+            write_u32(&mut out, rows.len() as u32);
+            for (rnum, cells) in rows {
+                write_u64(&mut out, rnum);
+                write_u32(&mut out, cells.len() as u32);
+                for c in cells {
+                    write_str(&mut out, &c);
+                }
+            }
+        }
+        Err(err) => {
+            out.push(0);
+            write_str(&mut out, &err);
+        }
+    }
+    RustBuf::from_vec(out)
+}
+
+/// Search one or more multi-GB files in parallel.
+/// Input packed: u32 n_paths, [str path], str cache_dir, str query, str col_filter, u8 case, u8 whole, u8 regex, u32 max_results
+/// Output packed: u8 ok, if ok: [u64 bytes_scanned, u32 n_hits, [u32 file_idx, u64 row_num, u64 byte_offset, u32 n_cells, [str]]] else [str err]
+#[no_mangle]
+pub unsafe extern "C" fn docsift_big_search(ptr: *const u8, len: usize) -> RustBuf {
+    let buf = if ptr.is_null() || len == 0 { &[] } else { slice::from_raw_parts(ptr, len) };
+    let mut off = 0usize;
+    let n_paths = read_packed_u32(buf, &mut off).unwrap_or(0) as usize;
+    let mut paths = Vec::with_capacity(n_paths);
+    for _ in 0..n_paths {
+        if let Some(p) = read_packed_str(buf, &mut off) {
+            paths.push(p.to_string());
+        }
+    }
+    let cache_dir = read_packed_str(buf, &mut off).unwrap_or("");
+    let query = read_packed_str(buf, &mut off).unwrap_or("");
+    let col_filter = read_packed_str(buf, &mut off).unwrap_or("");
+    let case_sensitive = buf.get(off).copied().unwrap_or(0) != 0;
+    let whole_word = buf.get(off + 1).copied().unwrap_or(0) != 0;
+    let regex_mode = buf.get(off + 2).copied().unwrap_or(0) != 0;
+    off += 3;
+    let max_results = read_packed_u32(buf, &mut off).unwrap_or(500) as usize;
+
+    let mut out = Vec::with_capacity(4096);
+    match bigdata::search_big_files(
+        &paths, cache_dir, query, col_filter, case_sensitive, whole_word, regex_mode, max_results,
+    ) {
+        Ok((hits, scanned)) => {
+            out.push(1);
+            write_u64(&mut out, scanned);
+            write_u32(&mut out, hits.len() as u32);
+            for h in hits {
+                write_u32(&mut out, h.file_idx as u32);
+                write_u64(&mut out, h.row_number);
+                write_u64(&mut out, h.byte_offset);
+                write_u32(&mut out, h.cells.len() as u32);
+                for c in h.cells {
+                    write_str(&mut out, &c);
+                }
+            }
+        }
+        Err(err) => {
+            out.push(0);
+            write_str(&mut out, &err);
+        }
     }
     RustBuf::from_vec(out)
 }

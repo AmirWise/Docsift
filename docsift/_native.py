@@ -108,6 +108,24 @@ class _NativeCore:
         ]
         self._lib.docsift_term_freq.restype = _RustBuf
 
+        self._lib.docsift_big_cancel_search.argtypes = []
+        self._lib.docsift_big_cancel_search.restype = None
+
+        self._lib.docsift_big_cancel_index.argtypes = []
+        self._lib.docsift_big_cancel_index.restype = None
+
+        self._lib.docsift_big_index_progress.argtypes = []
+        self._lib.docsift_big_index_progress.restype = _RustBuf
+
+        for fn in (self._lib.docsift_big_open, self._lib.docsift_big_search):
+            fn.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
+            fn.restype = _RustBuf
+
+        self._lib.docsift_big_read_rows.argtypes = [
+            ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint64, ctypes.c_size_t,
+        ]
+        self._lib.docsift_big_read_rows.restype = _RustBuf
+
     def _take_bytes(self, rbuf: _RustBuf) -> bytes:
         try:
             if not rbuf.ptr or rbuf.len == 0:
@@ -458,6 +476,108 @@ class _NativeCore:
             w, off = self._unpack_str(mv, off)
             terms.append(w)
         return terms
+
+    # -- Big Data / Multi-GB DB methods -------------------------------------
+
+    def big_cancel_search(self) -> None:
+        self._lib.docsift_big_cancel_search()
+
+    def big_cancel_index(self) -> None:
+        self._lib.docsift_big_cancel_index()
+
+    def big_index_progress(self) -> tuple[int, int, int]:
+        out = self._take_bytes(self._lib.docsift_big_index_progress())
+        if len(out) < 24:
+            return 0, 0, 0
+        return struct.unpack_from("<QQQ", out, 0)
+
+    def big_open(self, path: str, cache_dir: str, build_full: bool = False) -> dict:
+        buf = bytearray()
+        self._pack_str(buf, path)
+        self._pack_str(buf, cache_dir)
+        buf.append(1 if build_full else 0)
+        raw = bytes(buf)
+        out = self._take_bytes(self._lib.docsift_big_open(raw, len(raw)))
+        mv = memoryview(out)
+        ok = mv[0] == 1
+        if not ok:
+            err, _ = self._unpack_str(mv, 1)
+            raise RuntimeError(err)
+        file_size, total_rows, delim, is_jsonl, fully_indexed, n_headers = struct.unpack_from("<QQBBBI", mv, 1)
+        off = 1 + 23
+        headers = []
+        for _ in range(n_headers):
+            h, off = self._unpack_str(mv, off)
+            headers.append(h)
+        return {
+            "path": path,
+            "file_size": file_size,
+            "total_rows": total_rows,
+            "delimiter": chr(delim) if delim else "",
+            "is_jsonl": bool(is_jsonl),
+            "fully_indexed": bool(fully_indexed),
+            "headers": headers,
+        }
+
+    def big_read_rows(self, path: str, start_row: int, count: int) -> list[tuple[int, list[str]]]:
+        raw = path.encode("utf-8")
+        out = self._take_bytes(self._lib.docsift_big_read_rows(raw, len(raw), start_row, count))
+        mv = memoryview(out)
+        ok = mv[0] == 1
+        if not ok:
+            err, _ = self._unpack_str(mv, 1)
+            raise RuntimeError(err)
+        (n_rows,) = struct.unpack_from("<I", mv, 1)
+        off = 5
+        rows: list[tuple[int, list[str]]] = []
+        for _ in range(n_rows):
+            rnum, n_cells = struct.unpack_from("<QI", mv, off)
+            off += 12
+            cells = []
+            for _ in range(n_cells):
+                c, off = self._unpack_str(mv, off)
+                cells.append(c)
+            rows.append((rnum, cells))
+        return rows
+
+    def big_search(
+        self,
+        paths: list[str],
+        cache_dir: str,
+        query: str,
+        col_filter: str = "",
+        case_sensitive: bool = False,
+        whole_word: bool = False,
+        regex_mode: bool = False,
+        max_results: int = 500,
+    ) -> tuple[int, list[tuple[int, int, int, list[str]]]]:
+        buf = self._pack_strs(paths)
+        self._pack_str(buf, cache_dir)
+        self._pack_str(buf, query)
+        self._pack_str(buf, col_filter)
+        buf.append(1 if case_sensitive else 0)
+        buf.append(1 if whole_word else 0)
+        buf.append(1 if regex_mode else 0)
+        buf.extend(struct.pack("<I", max_results))
+        raw = bytes(buf)
+        out = self._take_bytes(self._lib.docsift_big_search(raw, len(raw)))
+        mv = memoryview(out)
+        ok = mv[0] == 1
+        if not ok:
+            err, _ = self._unpack_str(mv, 1)
+            raise RuntimeError(err)
+        bytes_scanned, n_hits = struct.unpack_from("<QI", mv, 1)
+        off = 13
+        hits: list[tuple[int, int, int, list[str]]] = []
+        for _ in range(n_hits):
+            f_idx, rnum, boff, n_cells = struct.unpack_from("<IQQI", mv, off)
+            off += 24
+            cells = []
+            for _ in range(n_cells):
+                c, off = self._unpack_str(mv, off)
+                cells.append(c)
+            hits.append((f_idx, rnum, boff, cells))
+        return bytes_scanned, hits
 
 
 def _load_core() -> _NativeCore | None:
