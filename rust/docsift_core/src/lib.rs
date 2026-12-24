@@ -1,4 +1,5 @@
 mod bigdata;
+mod bloom;
 mod parsers;
 mod query;
 mod scanner;
@@ -636,20 +637,20 @@ pub extern "C" fn docsift_big_index_progress() -> RustBuf {
     RustBuf::from_vec(out)
 }
 
-/// Input packed: str path, str cache_dir, u8 build_full
-/// Output packed: u8 ok, if ok: [u64 file_size, u64 total_rows, u8 delim, u8 is_jsonl, u8 fully_indexed, u32 n_headers, [str]] else [str err]
+/// Input packed: str path, str cache_dir, u8 build_mode (0=quick open, 1=sparse index, 2=sparse + bloom fast index)
+/// Output packed: u8 ok, if ok: [u64 file_size, u64 total_rows, u8 delim, u8 is_jsonl, u8 fully_indexed, u8 has_bloom, u32 n_headers, [str]] else [str err]
 #[no_mangle]
 pub unsafe extern "C" fn docsift_big_open(ptr: *const u8, len: usize) -> RustBuf {
     let buf = if ptr.is_null() || len == 0 { &[] } else { slice::from_raw_parts(ptr, len) };
     let mut off = 0usize;
     let path = read_packed_str(buf, &mut off).unwrap_or("");
     let cache_dir = read_packed_str(buf, &mut off).unwrap_or("");
-    let build_full = buf.get(off).copied().unwrap_or(0) != 0;
+    let build_mode = buf.get(off).copied().unwrap_or(0);
 
-    let res = if build_full {
-        bigdata::build_sparse_index(path, cache_dir)
-    } else {
-        bigdata::open_big_file(path, cache_dir)
+    let res = match build_mode {
+        2 => bigdata::build_sparse_and_bloom(path, cache_dir),
+        1 => bigdata::build_sparse_index(path, cache_dir),
+        _ => bigdata::open_big_file(path, cache_dir),
     };
 
     let mut out = Vec::with_capacity(256);
@@ -661,6 +662,7 @@ pub unsafe extern "C" fn docsift_big_open(ptr: *const u8, len: usize) -> RustBuf
             out.push(idx.delimiter);
             out.push(u8::from(idx.is_jsonl));
             out.push(u8::from(idx.fully_indexed));
+            out.push(u8::from(idx.has_bloom));
             write_u32(&mut out, idx.headers.len() as u32);
             for h in &idx.headers {
                 write_str(&mut out, h);
@@ -669,6 +671,38 @@ pub unsafe extern "C" fn docsift_big_open(ptr: *const u8, len: usize) -> RustBuf
         Err(err) => {
             out.push(0);
             write_str(&mut out, &err);
+        }
+    }
+    RustBuf::from_vec(out)
+}
+
+/// Poll live streaming search hits and progress while docsift_big_search runs in background.
+/// Output packed: u64 gen_id, u8 active, u8 bloom_used, u64 bytes_done, u64 bytes_total, u64 blocks_skipped, u64 blocks_total,
+///                u32 n_files, [u64 per_file_hits], u32 total_hits_so_far, u32 n_new_hits, [u32 file_idx, u64 row_num, u64 byte_offset, u32 n_cells, [str]]
+#[no_mangle]
+pub extern "C" fn docsift_big_search_poll(since_idx: u32) -> RustBuf {
+    let snap = bigdata::poll_big_search(since_idx as usize);
+    let mut out = Vec::with_capacity(1024);
+    write_u64(&mut out, snap.gen_id);
+    out.push(u8::from(snap.active));
+    out.push(u8::from(snap.bloom_used));
+    write_u64(&mut out, snap.bytes_done);
+    write_u64(&mut out, snap.bytes_total);
+    write_u64(&mut out, snap.blocks_skipped);
+    write_u64(&mut out, snap.blocks_total);
+    write_u32(&mut out, snap.per_file_hits.len() as u32);
+    for c in snap.per_file_hits {
+        write_u64(&mut out, c);
+    }
+    write_u32(&mut out, snap.total_hits as u32);
+    write_u32(&mut out, snap.new_hits.len() as u32);
+    for h in snap.new_hits {
+        write_u32(&mut out, h.file_idx as u32);
+        write_u64(&mut out, h.row_number);
+        write_u64(&mut out, h.byte_offset);
+        write_u32(&mut out, h.cells.len() as u32);
+        for c in h.cells {
+            write_str(&mut out, &c);
         }
     }
     RustBuf::from_vec(out)

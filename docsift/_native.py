@@ -126,6 +126,9 @@ class _NativeCore:
         ]
         self._lib.docsift_big_read_rows.restype = _RustBuf
 
+        self._lib.docsift_big_search_poll.argtypes = [ctypes.c_uint32]
+        self._lib.docsift_big_search_poll.restype = _RustBuf
+
     def _take_bytes(self, rbuf: _RustBuf) -> bytes:
         try:
             if not rbuf.ptr or rbuf.len == 0:
@@ -491,11 +494,18 @@ class _NativeCore:
             return 0, 0, 0
         return struct.unpack_from("<QQQ", out, 0)
 
-    def big_open(self, path: str, cache_dir: str, build_full: bool = False) -> dict:
+    def big_open(
+        self,
+        path: str,
+        cache_dir: str,
+        build_full: bool = False,
+        build_bloom: bool = False,
+    ) -> dict:
         buf = bytearray()
         self._pack_str(buf, path)
         self._pack_str(buf, cache_dir)
-        buf.append(1 if build_full else 0)
+        mode = 2 if build_bloom else (1 if build_full else 0)
+        buf.append(mode)
         raw = bytes(buf)
         out = self._take_bytes(self._lib.docsift_big_open(raw, len(raw)))
         mv = memoryview(out)
@@ -503,8 +513,10 @@ class _NativeCore:
         if not ok:
             err, _ = self._unpack_str(mv, 1)
             raise RuntimeError(err)
-        file_size, total_rows, delim, is_jsonl, fully_indexed, n_headers = struct.unpack_from("<QQBBBI", mv, 1)
-        off = 1 + 23
+        file_size, total_rows, delim, is_jsonl, fully_indexed, has_bloom, n_headers = struct.unpack_from(
+            "<QQBBBBI", mv, 1
+        )
+        off = 1 + 24
         headers = []
         for _ in range(n_headers):
             h, off = self._unpack_str(mv, off)
@@ -516,7 +528,41 @@ class _NativeCore:
             "delimiter": chr(delim) if delim else "",
             "is_jsonl": bool(is_jsonl),
             "fully_indexed": bool(fully_indexed),
+            "has_bloom": bool(has_bloom),
             "headers": headers,
+        }
+
+    def big_search_poll(self, since_idx: int = 0) -> dict:
+        out = self._take_bytes(self._lib.docsift_big_search_poll(max(0, int(since_idx))))
+        mv = memoryview(out)
+        gen_id, active, bloom_used, bytes_done, bytes_total, blocks_skipped, blocks_total, n_files = struct.unpack_from(
+            "<QBBQQQQI", mv, 0
+        )
+        off = 46
+        per_file_hits = list(struct.unpack_from(f"<{n_files}Q", mv, off)) if n_files else []
+        off += 8 * n_files
+        total_hits, n_new = struct.unpack_from("<II", mv, off)
+        off += 8
+        new_hits: list[tuple[int, int, int, list[str]]] = []
+        for _ in range(n_new):
+            f_idx, rnum, boff, n_cells = struct.unpack_from("<IQQI", mv, off)
+            off += 24
+            cells = []
+            for _ in range(n_cells):
+                c, off = self._unpack_str(mv, off)
+                cells.append(c)
+            new_hits.append((f_idx, rnum, boff, cells))
+        return {
+            "gen_id": gen_id,
+            "active": bool(active),
+            "bloom_used": bool(bloom_used),
+            "bytes_done": bytes_done,
+            "bytes_total": bytes_total,
+            "blocks_skipped": blocks_skipped,
+            "blocks_total": blocks_total,
+            "per_file_hits": per_file_hits,
+            "total_hits": total_hits,
+            "new_hits": new_hits,
         }
 
     def big_read_rows(self, path: str, start_row: int, count: int) -> list[tuple[int, list[str]]]:

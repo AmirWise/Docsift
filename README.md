@@ -4,6 +4,17 @@ Fast, modern, offline full-text document search powered by a **native Rust accel
 
 Point it at your folders and search in milliseconds. Docsift indexes `.pdf`, `.docx`, `.pptx`, `.xlsx`, `.odt`, `.epub`, `.md`, `.txt`, code files (`.py`, `.js`, `.ts`, `.html`, `.css`, `.sql`, etc.), and structured data (`.json`, `.yaml`, `.toml`, `.csv`, `.tsv`). Nothing leaves your machine — 100% offline, zero cloud, zero telemetry.
 
+## What's New in v0.7.0 — Block-Bloom Millisecond Big Data Search, 8 Themes & Bundled Fonts
+
+- **Block-Bloom Accelerator Index (`.dblm`) & Zero-Alloc Rust Search**:
+  - Single-pass parallel `.didx` + bit-sliced `.dblm` trigram Bloom indexing in `rust/docsift_core/src/bloom.rs` skips 99%+ of non-matching 512 KB blocks across 15+ GB databases for **millisecond searches**
+  - **Concurrent Fair Multi-File Search + Live Streaming**: Round-robin chunk scheduling across all selected files guarantees every database is represented fairly, streaming rows live while scanning with per-file hit counts
+  - **Unlimited Size & Results**: Removed 50 GB/file-size limits (`max_file_size_mb: 0 = Unlimited`, `bigdata_max_results: 0 = Unlimited`)
+- **UI/UX Overhaul, 8 Themes & Custom Fonts**:
+  - **Vazirmatn** bundled as default UI font alongside **Sahel**, **Inter**, and **JetBrains Mono** (selectable in Settings + any system font), adjustable font size (`8–18 pt`), and table density (`Compact` / `Comfortable` / `Spacious`)
+  - **8 Curated Color Themes + Custom Accent Color Picker**: Obsidian Dark, Clean Light, Midnight Nord, Warm Paper, Emerald Forest, Royal Violet, Crimson Slate, Amber Espresso
+  - Crisp cell match highlighting in Big Data grids, cleaner segmented header switcher, and elevated card styling
+
 ## What's New in v0.6.0 — Big Data / Multi-GB Database Explorer
 
 - **Massive Database & Big-File Mode (`Big Data / DB`, `Ctrl+2`) powered by Rust (`bigdata.rs`)**:

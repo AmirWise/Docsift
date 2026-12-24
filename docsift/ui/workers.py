@@ -82,7 +82,7 @@ class QuickWatchWorker(QThread):
             found = {
                 str(e.path): (e.mtime, e.size)
                 for e in scan(roots, supported_extensions(), excluded)
-                if 0 < e.size <= max_bytes
+                if e.size > 0 and (max_bytes <= 0 or e.size <= max_bytes)
             }
             with Database(self.db_path) as db:
                 known = db.file_signatures()

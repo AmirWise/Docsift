@@ -26,6 +26,7 @@ class BigFileMeta:
     delimiter: str
     is_jsonl: bool
     fully_indexed: bool
+    has_bloom: bool = False
     headers: list[str] = field(default_factory=list)
 
 
@@ -45,11 +46,15 @@ class BigSearchResponse:
     bytes_scanned: int
     elapsed_ms: float
     truncated: bool = False
+    bloom_used: bool = False
+    blocks_skipped: int = 0
+    blocks_total: int = 0
+    per_file_hits: list[int] = field(default_factory=list)
 
 
-def open_big_file(path: str | Path, build_full: bool = False) -> BigFileMeta:
+def open_big_file(path: str | Path, build_full: bool = False, build_bloom: bool = False) -> BigFileMeta:
     p = str(path)
-    info = CORE.big_open(p, bigdata_cache_dir(), build_full=build_full)
+    info = CORE.big_open(p, bigdata_cache_dir(), build_full=build_full, build_bloom=build_bloom)
     return BigFileMeta(
         path=p,
         name=Path(p).name,
@@ -58,6 +63,7 @@ def open_big_file(path: str | Path, build_full: bool = False) -> BigFileMeta:
         delimiter=info["delimiter"],
         is_jsonl=info["is_jsonl"],
         fully_indexed=info["fully_indexed"],
+        has_bloom=info.get("has_bloom", False),
         headers=info["headers"],
     )
 
@@ -73,7 +79,7 @@ def search_big_files(
     case_sensitive: bool = False,
     whole_word: bool = False,
     regex_mode: bool = False,
-    max_results: int = 1000,
+    max_results: int = 5000,
 ) -> BigSearchResponse:
     t0 = time.perf_counter()
     bytes_scanned, raw_hits = CORE.big_search(
@@ -84,9 +90,10 @@ def search_big_files(
         case_sensitive=case_sensitive,
         whole_word=whole_word,
         regex_mode=regex_mode,
-        max_results=max_results,
+        max_results=max(0, int(max_results)),
     )
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    snap = CORE.big_search_poll(0x7FFF_FFFF)
     names = [Path(p).name for p in paths_list]
     hits = [
         BigSearchHit(
@@ -103,8 +110,29 @@ def search_big_files(
         hits=hits,
         bytes_scanned=bytes_scanned,
         elapsed_ms=elapsed_ms,
-        truncated=len(hits) >= max_results,
+        truncated=(max_results > 0 and len(hits) >= max_results),
+        bloom_used=snap["bloom_used"],
+        blocks_skipped=snap["blocks_skipped"],
+        blocks_total=snap["blocks_total"],
+        per_file_hits=snap["per_file_hits"] or [0] * len(paths_list),
     )
+
+
+def poll_big_search(paths_list: list[str], since_idx: int = 0) -> dict:
+    snap = CORE.big_search_poll(since_idx)
+    names = [Path(p).name for p in paths_list]
+    new_hits = [
+        BigSearchHit(
+            file_path=paths_list[f_idx] if f_idx < len(paths_list) else "",
+            file_name=names[f_idx] if f_idx < len(names) else "",
+            row_number=rnum,
+            byte_offset=boff,
+            cells=cells,
+        )
+        for f_idx, rnum, boff, cells in snap["new_hits"]
+    ]
+    snap["new_hits"] = new_hits
+    return snap
 
 
 def cancel_big_search() -> None:

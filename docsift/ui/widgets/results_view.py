@@ -103,11 +103,11 @@ class ResultsModel(QAbstractListModel):
 class ResultDelegate(QStyledItemDelegate):
     MARGIN_X = 6
     MARGIN_Y = 4
-    PAD = 12
+    PAD = 13
 
     def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:
         fm = QFontMetrics(option.font)
-        height = fm.height() * 4 + self.PAD * 2 + 12 + self.MARGIN_Y * 2
+        height = fm.height() * 4 + self.PAD * 2 + 14 + self.MARGIN_Y * 2
         return QSize(max(option.rect.width(), 200), height)
 
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex) -> None:
@@ -126,13 +126,23 @@ class ResultDelegate(QStyledItemDelegate):
 
         rect = QRectF(option.rect).adjusted(self.MARGIN_X, self.MARGIN_Y, -self.MARGIN_X, -self.MARGIN_Y)
         path = QPainterPath()
-        path.addRoundedRect(rect, 11, 11)
+        path.addRoundedRect(rect, 12, 12)
 
         bg_color = pal.accent_soft if selected else (pal.hover if hovered else pal.surface)
         painter.fillPath(path, QColor(bg_color))
-        border_pen = QPen(QColor(pal.accent if selected else pal.border), 1.3 if selected else 1.0)
+        border_pen = QPen(QColor(pal.accent if selected else pal.border), 1.4 if selected else 1.0)
         painter.setPen(border_pen)
         painter.drawPath(path)
+
+        is_rtl = bool(option.direction == Qt.LayoutDirection.RightToLeft)
+        # Subtle colored stripe along leading edge for clean visual hierarchy
+        if selected or hovered:
+            stripe_w = 3.5
+            stripe_x = (rect.right() - stripe_w - 1) if is_rtl else (rect.left() + 1)
+            stripe_rect = QRectF(stripe_x, rect.top() + 8, stripe_w, rect.height() - 16)
+            stripe_path = QPainterPath()
+            stripe_path.addRoundedRect(stripe_rect, 1.5, 1.5)
+            painter.fillPath(stripe_path, QColor(pal.accent if selected else theme.type_color(item.doc.ext)))
 
         base_font = option.font
         fm = QFontMetrics(base_font)
@@ -140,7 +150,6 @@ class ResultDelegate(QStyledItemDelegate):
         x = rect.left() + self.PAD
         y = rect.top() + self.PAD
         right = rect.right() - self.PAD
-        is_rtl = bool(option.direction == Qt.LayoutDirection.RightToLeft)
 
         # 1. Type badge (Pill)
         badge_font = QFont(base_font)
@@ -167,22 +176,35 @@ class ResultDelegate(QStyledItemDelegate):
             painter.drawPixmap(int(star_x), int(y + 2), star_pm)
             star_offset = star_size + 6
 
-        # 2. Metadata (date, size, hits)
-        meta_parts = [relative_time(item.doc.mtime), human_size(item.doc.size)]
+        # 2. Hits accent pill + Metadata (date, size)
+        hit_pill_w = 0.0
         if item.hits > 0:
-            meta_parts.append(tr("hits_count", count=item.hits))
-        meta = "  ·  ".join(meta_parts)
+            hit_txt = tr("hits_count", count=item.hits)
+            hit_pill_w = bfm.horizontalAdvance(hit_txt) + 14
+            hp_x = x if is_rtl else (right - hit_pill_w)
+            hp_rect = QRectF(hp_x, y + 1, hit_pill_w, line - 1)
+            hp_path = QPainterPath()
+            hp_path.addRoundedRect(hp_rect, 6, 6)
+            painter.fillPath(hp_path, QColor(pal.accent_soft))
+            painter.setFont(badge_font)
+            painter.setPen(QColor(pal.accent_strong))
+            painter.drawText(hp_rect, Qt.AlignmentFlag.AlignCenter, hit_txt)
+
+        meta = f"{relative_time(item.doc.mtime)}  ·  {human_size(item.doc.size)}"
         painter.setFont(base_font)
         meta_w = fm.horizontalAdvance(meta)
+        meta_total_w = meta_w + (hit_pill_w + 8 if hit_pill_w > 0 else 0)
         painter.setPen(QColor(pal.text_muted))
         if is_rtl:
+            mx = x + (hit_pill_w + 8 if hit_pill_w > 0 else 0)
             painter.drawText(
-                QRectF(x, y, meta_w, line),
+                QRectF(mx, y, meta_w, line),
                 Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, meta,
             )
         else:
+            mx = right - meta_total_w
             painter.drawText(
-                QRectF(right - meta_w, y, meta_w, line),
+                QRectF(mx, y, meta_w, line),
                 Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, meta,
             )
 
@@ -191,12 +213,12 @@ class ResultDelegate(QStyledItemDelegate):
         name_font.setBold(True)
         nfm = QFontMetrics(name_font)
         if is_rtl:
-            name_x = x + meta_w + 12
+            name_x = x + meta_total_w + 12
             name_w = max(right - badge_w - star_offset - 8 - name_x, 40)
             name_align = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         else:
             name_x = x + badge_w + star_offset + 8
-            name_w = max(right - meta_w - 12 - name_x, 40)
+            name_w = max(right - meta_total_w - 12 - name_x, 40)
             name_align = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
 
         painter.setFont(name_font)

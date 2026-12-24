@@ -173,7 +173,7 @@ class Indexer:
         max_bytes = self.settings.max_file_bytes
         excluded = set(self.settings.excluded_dirs)
         for i, entry in enumerate(scan(roots, supported_extensions(), excluded, should_stop)):
-            if entry.size > max_bytes or entry.size == 0:
+            if entry.size == 0 or (max_bytes > 0 and entry.size > max_bytes):
                 summary.skipped += 1
                 continue
             found.append(entry)

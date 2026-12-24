@@ -67,11 +67,51 @@ PAPER = Palette(
     danger="#dc2626", warning="#d97706", success="#059669", scroll="#d6cfc3",
 )
 
+EMERALD = Palette(
+    name="emerald",
+    bg="#08120f", surface="#0f1d18", surface_alt="#162922", border="#233d33", hover="#1b322a",
+    text="#ecfdf5", text_muted="#86b3a3",
+    accent="#10b981", accent_hover="#34d399", accent_soft="#123226", accent_strong="#6ee7b7",
+    accent_text="#042419", highlight_bg="#065f46", highlight_fg="#a7f3d0",
+    danger="#f87171", warning="#fbbf24", success="#34d399", scroll="#2c4a3f",
+)
+
+VIOLET = Palette(
+    name="violet",
+    bg="#0b0a14", surface="#131122", surface_alt="#1b1830", border="#2c274a", hover="#231f3d",
+    text="#f3f1ff", text_muted="#9f96c4",
+    accent="#8b5cf6", accent_hover="#a78bfa", accent_soft="#241c45", accent_strong="#c4b5fd",
+    accent_text="#ffffff", highlight_bg="#4c1d95", highlight_fg="#ede9fe",
+    danger="#fb7185", warning="#fbbf24", success="#34d399", scroll="#3b3563",
+)
+
+CRIMSON = Palette(
+    name="crimson",
+    bg="#120b0e", surface="#1b1116", surface_alt="#25181e", border="#3e2731", hover="#2f1e26",
+    text="#fff1f2", text_muted="#c495a3",
+    accent="#f43f5e", accent_hover="#fb7185", accent_soft="#3a1622", accent_strong="#fda4af",
+    accent_text="#ffffff", highlight_bg="#881337", highlight_fg="#ffe4e6",
+    danger="#fb7185", warning="#fbbf24", success="#34d399", scroll="#523542",
+)
+
+AMBER = Palette(
+    name="amber",
+    bg="#110e09", surface="#1b160e", surface_alt="#251f14", border="#3d3321", hover="#2f2719",
+    text="#fffbeb", text_muted="#bfae8e",
+    accent="#f59e0b", accent_hover="#fbbf24", accent_soft="#362812", accent_strong="#fde68a",
+    accent_text="#1f1404", highlight_bg="#78350f", highlight_fg="#fef3c7",
+    danger="#f87171", warning="#fbbf24", success="#34d399", scroll="#52442c",
+)
+
 PALETTES = {
     "dark": DARK,
     "light": LIGHT,
     "nord": NORD,
     "paper": PAPER,
+    "emerald": EMERALD,
+    "violet": VIOLET,
+    "crimson": CRIMSON,
+    "amber": AMBER,
 }
 
 _TYPE_COLOURS = {
@@ -114,38 +154,92 @@ _TYPE_COLOURS = {
 
 
 _current: Palette = DARK
-_font_family: str = ""
+_font_family: str = "Vazirmatn"
 _font_size: int = 10
+_accent_override: str = ""
+_density: str = "comfortable"
 
 
 def current() -> Palette:
     return _current
 
 
-def palette_named(name: str) -> Palette:
-    return PALETTES.get(name, DARK)
+def palette_named(name: str, accent_override: str = "") -> Palette:
+    base = PALETTES.get(name, DARK)
+    return with_accent(base, accent_override)
+
+
+def with_accent(base: Palette, hex_color: str) -> Palette:
+    """Apply an optional custom accent hex color harmoniously onto any palette."""
+    if not hex_color:
+        return base
+    c = QColor(hex_color)
+    if not c.isValid():
+        return base
+    is_light_bg = QColor(base.bg).lightness() > 140
+    hover_c = c.darker(115) if is_light_bg else c.lighter(120)
+    surf_c = QColor(base.surface)
+    # Mix surface + accent for crisp soft pill background
+    soft_r = int(surf_c.red() * 0.82 + c.red() * 0.18)
+    soft_g = int(surf_c.green() * 0.82 + c.green() * 0.18)
+    soft_b = int(surf_c.blue() * 0.82 + c.blue() * 0.18)
+    soft_hex = f"#{soft_r:02x}{soft_g:02x}{soft_b:02x}"
+    strong_c = c.darker(135) if is_light_bg else c.lighter(138)
+    luma = 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()
+    accent_text = "#0f172a" if luma > 165 else "#ffffff"
+    return Palette(
+        name=base.name,
+        bg=base.bg,
+        surface=base.surface,
+        surface_alt=base.surface_alt,
+        border=base.border,
+        hover=base.hover,
+        text=base.text,
+        text_muted=base.text_muted,
+        accent=c.name(),
+        accent_hover=hover_c.name(),
+        accent_soft=soft_hex,
+        accent_strong=strong_c.name(),
+        accent_text=accent_text,
+        highlight_bg=base.highlight_bg,
+        highlight_fg=base.highlight_fg,
+        danger=base.danger,
+        warning=base.warning,
+        success=base.success,
+        scroll=base.scroll,
+    )
 
 
 def type_color(ext: str) -> str:
     return _TYPE_COLOURS.get(ext.lower(), "#7a8394")
 
 
-def apply(app: QApplication, name: str, font_family: str = "", font_size: int = 10) -> None:
-    global _current, _font_family, _font_size
-    _current = palette_named(name)
+def apply(
+    app: QApplication,
+    name: str,
+    font_family: str = "",
+    font_size: int = 10,
+    accent_color: str = "",
+    density: str = "comfortable",
+) -> None:
+    global _current, _font_family, _font_size, _accent_override, _density
     _font_family = font_family
     _font_size = font_size
+    _accent_override = accent_color or ""
+    _density = density if density in ("compact", "comfortable", "spacious") else "comfortable"
+    _current = palette_named(name, _accent_override)
 
     font = QFont(font_family) if font_family else QFont(app.font())
     font.setPointSize(font_size)
     app.setFont(font)
 
     app.setPalette(_qpalette(_current))
-    app.setStyleSheet(stylesheet(_current, font_family, font_size))
+    app.setStyleSheet(stylesheet(_current, font_family, font_size, _density))
 
 
-def switch(app: QApplication, name: str) -> None:
-    apply(app, name, _font_family, _font_size)
+def switch(app: QApplication, name: str, accent_color: str | None = None) -> None:
+    eff_accent = _accent_override if accent_color is None else accent_color
+    apply(app, name, _font_family, _font_size, eff_accent, _density)
 
 
 def _qpalette(p: Palette) -> QPalette:
@@ -372,31 +466,54 @@ QTableView {
     color: $text;
     gridline-color: $border;
     border: 1px solid $border;
-    border-radius: 10px;
+    border-radius: 12px;
     selection-background-color: $accent_soft;
     selection-color: $text;
 }
-QTableView::item { padding: 4px 8px; }
+QTableView::item { padding: ${cell_pad_v}px ${cell_pad_h}px; }
 QHeaderView::section {
     background: $surface_alt;
     color: $text_muted;
     border: none;
     border-right: 1px solid $border;
-    border-bottom: 1px solid $border;
-    padding: 6px 10px;
-    font-weight: 600;
+    border-bottom: 1.5px solid $border;
+    padding: ${hdr_pad_v}px 10px;
+    font-weight: 700;
 }
 QTableCornerButton::section {
     background: $surface_alt;
     border: none;
     border-right: 1px solid $border;
-    border-bottom: 1px solid $border;
+    border-bottom: 1.5px solid $border;
+}
+QToolButton[segment="true"] {
+    background: transparent;
+    color: $text_muted;
+    border: none;
+    border-radius: 8px;
+    padding: 5px 14px;
+    font-weight: 600;
+}
+QToolButton[segment="true"]:hover { color: $text; background: $hover; }
+QToolButton[segment="true"]:checked {
+    background: $accent;
+    color: $accent_text;
 }
 """)
 
 
-def stylesheet(p: Palette, font_family: str, font_size: int) -> str:
+def stylesheet(
+    p: Palette,
+    font_family: str,
+    font_size: int,
+    density: str = "comfortable",
+) -> str:
     font_rule = f'font-family: "{font_family}";' if font_family else ""
+    cell_pad_v, cell_pad_h, hdr_pad_v = {
+        "compact": (2, 7, 4),
+        "comfortable": (5, 9, 7),
+        "spacious": (8, 12, 9),
+    }.get(density, (5, 9, 7))
     return _QSS.substitute(
         **asdict(p),
         font_rule=font_rule,
@@ -406,4 +523,7 @@ def stylesheet(p: Palette, font_family: str, font_size: int) -> str:
         size_xl=font_size + 5,
         size_search=font_size + 3,
         size_glyph=font_size + 14,
+        cell_pad_v=cell_pad_v,
+        cell_pad_h=cell_pad_h,
+        hdr_pad_v=hdr_pad_v,
     )

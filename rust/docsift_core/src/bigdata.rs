@@ -7,6 +7,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::UNIX_EPOCH;
 
+use crate::bloom::{
+    self, BlockBitset, BLOOM_BLOCK_BYTES, BLOOM_SEG_BLOCKS,
+};
 use crate::text::normalize_text;
 
 const DEFAULT_STRIDE: u64 = 4096;
@@ -78,17 +81,85 @@ pub struct BigFileIndex {
     pub checkpoints: Vec<u64>,
     pub total_rows: u64,
     pub fully_indexed: bool,
+    pub has_bloom: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct BigSearchSnapshot {
+    pub gen_id: u64,
+    pub active: bool,
+    pub bloom_used: bool,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub blocks_skipped: u64,
+    pub blocks_total: u64,
+    pub per_file_hits: Vec<u64>,
+    pub total_hits: usize,
+    pub new_hits: Vec<BigSearchHit>,
+}
+
+struct LiveSearchState {
+    gen_id: u64,
+    bloom_used: bool,
+    blocks_skipped: u64,
+    blocks_total: u64,
+    per_file_hits: Vec<u64>,
+    hits: Vec<BigSearchHit>,
+}
+
+impl LiveSearchState {
+    fn new() -> Self {
+        Self {
+            gen_id: 0,
+            bloom_used: false,
+            blocks_skipped: 0,
+            blocks_total: 0,
+            per_file_hits: Vec::new(),
+            hits: Vec::new(),
+        }
+    }
 }
 
 static INDEX_STORE: OnceLock<Mutex<HashMap<String, Arc<BigFileIndex>>>> = OnceLock::new();
+static LIVE_SEARCH: OnceLock<Mutex<LiveSearchState>> = OnceLock::new();
 static CANCEL_SEARCH: AtomicBool = AtomicBool::new(false);
 static CANCEL_INDEX: AtomicBool = AtomicBool::new(false);
+static SEARCH_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SEARCH_GEN: AtomicU64 = AtomicU64::new(0);
+static SEARCH_BYTES_DONE: AtomicU64 = AtomicU64::new(0);
+static SEARCH_BYTES_TOTAL: AtomicU64 = AtomicU64::new(0);
 static IDX_BYTES_DONE: AtomicU64 = AtomicU64::new(0);
 static IDX_BYTES_TOTAL: AtomicU64 = AtomicU64::new(0);
 static IDX_ROWS_DONE: AtomicU64 = AtomicU64::new(0);
 
 fn store() -> &'static Mutex<HashMap<String, Arc<BigFileIndex>>> {
     INDEX_STORE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn live_state() -> &'static Mutex<LiveSearchState> {
+    LIVE_SEARCH.get_or_init(|| Mutex::new(LiveSearchState::new()))
+}
+
+pub fn poll_big_search(since_idx: usize) -> BigSearchSnapshot {
+    let guard = live_state().lock().unwrap();
+    let total_hits = guard.hits.len();
+    let new_hits = if since_idx < total_hits {
+        guard.hits[since_idx..].to_vec()
+    } else {
+        Vec::new()
+    };
+    BigSearchSnapshot {
+        gen_id: guard.gen_id,
+        active: SEARCH_ACTIVE.load(Ordering::Relaxed),
+        bloom_used: guard.bloom_used,
+        bytes_done: SEARCH_BYTES_DONE.load(Ordering::Relaxed),
+        bytes_total: SEARCH_BYTES_TOTAL.load(Ordering::Relaxed),
+        blocks_skipped: guard.blocks_skipped,
+        blocks_total: guard.blocks_total,
+        per_file_hits: guard.per_file_hits.clone(),
+        total_hits,
+        new_hits,
+    }
 }
 
 pub fn cancel_big_search() {
@@ -420,6 +491,7 @@ fn load_cached_index(cache_path: &Path, path: &str, size: u64, mtime: u64) -> Op
         checkpoints,
         total_rows,
         fully_indexed: true,
+        has_bloom: false,
     })
 }
 
@@ -468,6 +540,14 @@ pub fn open_big_file(path_str: &str, cache_dir: &str) -> Result<Arc<BigFileIndex
         let guard = store().lock().unwrap();
         if let Some(existing) = guard.get(path_str) {
             if existing.file_size == file_size && existing.mtime_secs == mtime_secs {
+                if !existing.has_bloom && bloom::has_valid_bloom(cache_dir, path_str, file_size, mtime_secs) {
+                    let mut cloned = (**existing).clone();
+                    cloned.has_bloom = true;
+                    let arc = Arc::new(cloned);
+                    drop(guard);
+                    store().lock().unwrap().insert(path_str.to_string(), Arc::clone(&arc));
+                    return Ok(arc);
+                }
                 return Ok(Arc::clone(existing));
             }
         }
@@ -476,7 +556,8 @@ pub fn open_big_file(path_str: &str, cache_dir: &str) -> Result<Arc<BigFileIndex
     // Check disk `.didx` cache
     if !cache_dir.is_empty() {
         let cp = cache_file_path(cache_dir, path_str, file_size, mtime_secs);
-        if let Some(cached) = load_cached_index(&cp, path_str, file_size, mtime_secs) {
+        if let Some(mut cached) = load_cached_index(&cp, path_str, file_size, mtime_secs) {
+            cached.has_bloom = bloom::has_valid_bloom(cache_dir, path_str, file_size, mtime_secs);
             let arc = Arc::new(cached);
             store().lock().unwrap().insert(path_str.to_string(), Arc::clone(&arc));
             return Ok(arc);
@@ -541,6 +622,7 @@ pub fn open_big_file(path_str: &str, cache_dir: &str) -> Result<Arc<BigFileIndex
         checkpoints: vec![data_start_offset],
         total_rows: est_rows,
         fully_indexed: file_size <= sample.len() as u64,
+        has_bloom: bloom::has_valid_bloom(cache_dir, path_str, file_size, mtime_secs),
     });
     store().lock().unwrap().insert(path_str.to_string(), Arc::clone(&idx));
     Ok(idx)
@@ -548,9 +630,66 @@ pub fn open_big_file(path_str: &str, cache_dir: &str) -> Result<Arc<BigFileIndex
 
 /// Stream the entire file in 4 MB chunks to build the exact sparse row->byte-offset index.
 pub fn build_sparse_index(path_str: &str, cache_dir: &str) -> Result<Arc<BigFileIndex>, String> {
+    build_index_internal(path_str, cache_dir, false)
+}
+
+/// Build BOTH the sparse `.didx` index and the bit-sliced Block-Bloom `.dblm` accelerator in one sequential pass.
+pub fn build_sparse_and_bloom(path_str: &str, cache_dir: &str) -> Result<Arc<BigFileIndex>, String> {
+    build_index_internal(path_str, cache_dir, true)
+}
+
+fn flush_bloom_batch(
+    raw_batch: &mut Vec<Vec<u8>>,
+    delim: u8,
+    is_win1256: bool,
+    seg_bitsets: &mut Vec<BlockBitset>,
+    bloom_file: &mut File,
+) -> Result<(), String> {
+    if raw_batch.is_empty() {
+        return Ok(());
+    }
+    let batch = std::mem::take(raw_batch);
+    let n = batch.len();
+    let workers = thread::available_parallelism()
+        .map(|p| p.get().clamp(2, 8))
+        .unwrap_or(4)
+        .min(n.max(1));
+
+    let results: Mutex<Vec<Option<BlockBitset>>> = Mutex::new((0..n).map(|_| None).collect());
+    let next_i = AtomicUsize::new(0);
+    thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| loop {
+                let idx = next_i.fetch_add(1, Ordering::Relaxed);
+                if idx >= n {
+                    break;
+                }
+                let bs = bloom::hash_block_bytes(&batch[idx], delim, is_win1256);
+                results.lock().unwrap()[idx] = Some(bs);
+            });
+        }
+    });
+
+    for item in results.into_inner().unwrap() {
+        if let Some(bs) = item {
+            seg_bitsets.push(bs);
+            if seg_bitsets.len() == BLOOM_SEG_BLOCKS {
+                bloom::write_transposed_segment(bloom_file, seg_bitsets)?;
+                seg_bitsets.clear();
+            }
+        }
+    }
+    Ok(())
+}
+
+fn build_index_internal(
+    path_str: &str,
+    cache_dir: &str,
+    build_bloom: bool,
+) -> Result<Arc<BigFileIndex>, String> {
     CANCEL_INDEX.store(false, Ordering::SeqCst);
     let base = open_big_file(path_str, cache_dir)?;
-    if base.fully_indexed {
+    if base.fully_indexed && (!build_bloom || base.has_bloom || cache_dir.is_empty()) {
         return Ok(base);
     }
 
@@ -562,6 +701,22 @@ pub fn build_sparse_index(path_str: &str, cache_dir: &str) -> Result<Arc<BigFile
     IDX_BYTES_DONE.store(base.data_start_offset, Ordering::Relaxed);
     IDX_ROWS_DONE.store(0, Ordering::Relaxed);
 
+    let num_bloom_blocks = ((base.file_size + BLOOM_BLOCK_BYTES - 1) / BLOOM_BLOCK_BYTES).max(1);
+    let mut bloom_paths: Option<(PathBuf, PathBuf)> = None;
+    let mut bloom_file: Option<File> = None;
+    if build_bloom && !cache_dir.is_empty() {
+        let (tmp_p, final_p) = bloom::bloom_atomic_save_temp_path(
+            cache_dir,
+            &base.path,
+            base.file_size,
+            base.mtime_secs,
+        );
+        let mut bf = File::create(&tmp_p).map_err(|e| format!("bloom create failed: {e}"))?;
+        bloom::write_bloom_header(&mut bf, base.file_size, base.mtime_secs, num_bloom_blocks)?;
+        bloom_paths = Some((tmp_p, final_p));
+        bloom_file = Some(bf);
+    }
+
     let mut buf = vec![0u8; SCAN_CHUNK_BYTES];
     let mut checkpoints = vec![base.data_start_offset];
     let mut row_count = 0u64;
@@ -570,18 +725,128 @@ pub fn build_sparse_index(path_str: &str, cache_dir: &str) -> Result<Arc<BigFile
     let mut last_byte_was_content = false;
     let check_quotes = base.delimiter != 0;
 
+    // Bloom line-aligned block accumulator
+    let mut cur_bloom_blk: u64 = base.data_start_offset / BLOOM_BLOCK_BYTES;
+    let mut blocks_pushed: u64 = 0;
+    let mut cur_blk_buf: Vec<u8> = if bloom_file.is_some() {
+        Vec::with_capacity(BLOOM_BLOCK_BYTES as usize + 4096)
+    } else {
+        Vec::new()
+    };
+    let mut raw_batch: Vec<Vec<u8>> = Vec::with_capacity(32);
+    let mut seg_bitsets: Vec<BlockBitset> = Vec::new();
+    let mut line_start_blk: u64 = base.data_start_offset / BLOOM_BLOCK_BYTES;
+
+    let cleanup_tmp = |paths: &Option<(PathBuf, PathBuf)>| {
+        if let Some((tmp_p, _)) = paths {
+            let _ = fs::remove_file(tmp_p);
+        }
+    };
+
     loop {
         if CANCEL_INDEX.load(Ordering::Relaxed) {
+            drop(bloom_file);
+            cleanup_tmp(&bloom_paths);
             return Err("cancelled".to_string());
         }
-        let n = f.read(&mut buf).map_err(|e| format!("read failed: {e}"))?;
-        if n == 0 {
-            break;
-        }
+        let n = match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) => {
+                drop(bloom_file);
+                cleanup_tmp(&bloom_paths);
+                return Err(format!("read failed: {e}"));
+            }
+        };
         let slice = &buf[..n];
 
+        if let Some(ref mut bf) = bloom_file {
+            let mut pos = 0usize;
+            while pos < slice.len() {
+                if cur_blk_buf.is_empty() {
+                    while blocks_pushed < line_start_blk {
+                        raw_batch.push(Vec::new());
+                        blocks_pushed += 1;
+                        if raw_batch.len() >= 32 {
+                            flush_bloom_batch(
+                                &mut raw_batch,
+                                base.delimiter,
+                                base.is_win1256,
+                                &mut seg_bitsets,
+                                bf,
+                            )?;
+                        }
+                    }
+                    cur_bloom_blk = line_start_blk;
+                }
+                if let Some(rel_nl) = slice[pos..].iter().position(|&b| b == b'\n') {
+                    let end = pos + rel_nl + 1;
+                    if line_start_blk > cur_bloom_blk && !cur_blk_buf.is_empty() {
+                        raw_batch.push(std::mem::take(&mut cur_blk_buf));
+                        blocks_pushed += 1;
+                        while blocks_pushed < line_start_blk {
+                            raw_batch.push(Vec::new());
+                            blocks_pushed += 1;
+                            if raw_batch.len() >= 32 {
+                                flush_bloom_batch(
+                                    &mut raw_batch,
+                                    base.delimiter,
+                                    base.is_win1256,
+                                    &mut seg_bitsets,
+                                    bf,
+                                )?;
+                            }
+                        }
+                        if raw_batch.len() >= 32 {
+                            flush_bloom_batch(
+                                &mut raw_batch,
+                                base.delimiter,
+                                base.is_win1256,
+                                &mut seg_bitsets,
+                                bf,
+                            )?;
+                        }
+                        cur_bloom_blk = line_start_blk;
+                    }
+                    cur_blk_buf.extend_from_slice(&slice[pos..end]);
+                    let next_abs = abs_offset + end as u64;
+                    line_start_blk = next_abs / BLOOM_BLOCK_BYTES;
+                    pos = end;
+                } else {
+                    if line_start_blk > cur_bloom_blk && !cur_blk_buf.is_empty() {
+                        raw_batch.push(std::mem::take(&mut cur_blk_buf));
+                        blocks_pushed += 1;
+                        while blocks_pushed < line_start_blk {
+                            raw_batch.push(Vec::new());
+                            blocks_pushed += 1;
+                            if raw_batch.len() >= 32 {
+                                flush_bloom_batch(
+                                    &mut raw_batch,
+                                    base.delimiter,
+                                    base.is_win1256,
+                                    &mut seg_bitsets,
+                                    bf,
+                                )?;
+                            }
+                        }
+                        if raw_batch.len() >= 32 {
+                            flush_bloom_batch(
+                                &mut raw_batch,
+                                base.delimiter,
+                                base.is_win1256,
+                                &mut seg_bitsets,
+                                bf,
+                            )?;
+                        }
+                        cur_bloom_blk = line_start_blk;
+                    }
+                    cur_blk_buf.extend_from_slice(&slice[pos..]);
+                    break;
+                }
+            }
+        }
+
         if !check_quotes || !slice.contains(&b'"') {
-            // Fast path: no quotes in this 4MB block!
             if !in_quotes {
                 for (i, &b) in slice.iter().enumerate() {
                     if b == b'\n' {
@@ -630,6 +895,46 @@ pub fn build_sparse_index(path_str: &str, cache_dir: &str) -> Result<Arc<BigFile
         row_count += 1;
     }
 
+    let mut has_bloom = base.has_bloom;
+    if let Some(mut bf) = bloom_file {
+        if !cur_blk_buf.is_empty() {
+            raw_batch.push(cur_blk_buf);
+            blocks_pushed += 1;
+        }
+        while blocks_pushed < num_bloom_blocks {
+            raw_batch.push(Vec::new());
+            blocks_pushed += 1;
+            if raw_batch.len() >= 32 {
+                flush_bloom_batch(
+                    &mut raw_batch,
+                    base.delimiter,
+                    base.is_win1256,
+                    &mut seg_bitsets,
+                    &mut bf,
+                )?;
+            }
+        }
+        flush_bloom_batch(
+            &mut raw_batch,
+            base.delimiter,
+            base.is_win1256,
+            &mut seg_bitsets,
+            &mut bf,
+        )?;
+        if !seg_bitsets.is_empty() {
+            bloom::write_transposed_segment(&mut bf, &seg_bitsets)?;
+            seg_bitsets.clear();
+        }
+        let _ = bf.flush();
+        drop(bf);
+        if let Some((tmp_p, final_p)) = bloom_paths {
+            let _ = fs::remove_file(&final_p);
+            if fs::rename(&tmp_p, &final_p).is_ok() {
+                has_bloom = true;
+            }
+        }
+    }
+
     let finished = BigFileIndex {
         path: base.path.clone(),
         file_size: base.file_size,
@@ -643,6 +948,7 @@ pub fn build_sparse_index(path_str: &str, cache_dir: &str) -> Result<Arc<BigFile
         checkpoints,
         total_rows: row_count,
         fully_indexed: true,
+        has_bloom,
     };
 
     if !cache_dir.is_empty() {
@@ -759,7 +1065,9 @@ enum SearchAtom {
         col_idx: Option<usize>,
         negated: bool,
         ascii_needle: Option<Vec<u8>>,
+        ascii_has_digits: bool,
         utf8_anchor: Option<Vec<u8>>,
+        req_2byte: Vec<[u8; 2]>,
     },
     Compare {
         col_idx: usize,
@@ -772,6 +1080,12 @@ enum SearchAtom {
         col_idx: Option<usize>,
         negated: bool,
     },
+}
+
+#[derive(Default)]
+struct SearchScratch {
+    norm_line: String,
+    cell_norm: String,
 }
 
 #[derive(Debug, Clone)]
@@ -832,10 +1146,48 @@ fn find_subslice_exact(haystack: &[u8], needle: &[u8]) -> bool {
     false
 }
 
-/// Extract the longest UTF-8 byte sequence of invariant Persian/Arabic/ASCII chars for fast raw-byte prefiltering.
-fn extract_fast_anchor(norm: &str) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+#[inline]
+fn find_2byte_exact(haystack: &[u8], pair: [u8; 2]) -> bool {
+    if haystack.len() < 2 {
+        return false;
+    }
+    let b0 = pair[0];
+    let b1 = pair[1];
+    let mut i = 0usize;
+    let limit = haystack.len() - 1;
+    while i < limit {
+        if haystack[i] == b0 && haystack[i + 1] == b1 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[inline]
+fn has_persian_or_arabic_digits(haystack: &[u8]) -> bool {
+    // Persian digits 0..9: DB B0..B9, Arabic-Indic 0..9: D9 A0..A9
+    let mut i = 0usize;
+    let limit = haystack.len().saturating_sub(1);
+    while i < limit {
+        let b = haystack[i];
+        if (b == 0xDB && (0xB0..=0xB9).contains(&haystack[i + 1]))
+            || (b == 0xD9 && (0xA0..=0xA9).contains(&haystack[i + 1]))
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Extract fast raw-byte prefilters: ASCII needle, longest invariant UTF-8 anchor,
+/// and up to 4 exact 2-byte invariant Persian/Arabic consonants.
+fn extract_fast_anchor(norm: &str) -> (Option<Vec<u8>>, bool, Option<Vec<u8>>, Vec<[u8; 2]>) {
     if norm.is_ascii() {
-        return (Some(norm.to_ascii_lowercase().into_bytes()), None);
+        let lower = norm.to_ascii_lowercase().into_bytes();
+        let has_digits = lower.iter().any(|b| b.is_ascii_digit());
+        return (Some(lower), has_digits, None, Vec::new());
     }
     // Characters that have variants in Persian/Arabic documents (skip them as raw byte anchors)
     let is_invariant = |ch: char| -> bool {
@@ -846,8 +1198,17 @@ fn extract_fast_anchor(norm: &str) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
     };
     let mut best = String::new();
     let mut cur = String::new();
+    let mut req_2byte: Vec<[u8; 2]> = Vec::new();
     for ch in norm.chars() {
         if is_invariant(ch) {
+            let mut enc = [0u8; 4];
+            let bytes = ch.encode_utf8(&mut enc).as_bytes();
+            if bytes.len() == 2 && req_2byte.len() < 4 {
+                let p = [bytes[0], bytes[1]];
+                if !req_2byte.contains(&p) {
+                    req_2byte.push(p);
+                }
+            }
             cur.push(ch);
             if cur.len() > best.len() {
                 best = cur.clone();
@@ -856,11 +1217,12 @@ fn extract_fast_anchor(norm: &str) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
             cur.clear();
         }
     }
-    if best.len() >= 2 {
-        (None, Some(best.into_bytes()))
+    let anchor = if best.len() >= 2 {
+        Some(best.into_bytes())
     } else {
-        (None, None)
-    }
+        None
+    };
+    (None, false, anchor, req_2byte)
 }
 
 /// Simple panic-free wildcard/regex matcher for Big-Data regex mode (`*`, `?`, `.`, `.*`, `\d`, `\w`, `^`, `$`, `|`).
@@ -1056,18 +1418,92 @@ fn parse_big_query(
         if norm.is_empty() {
             continue;
         }
-        let (ascii_needle, utf8_anchor) = extract_fast_anchor(&norm);
+        let (ascii_needle, ascii_has_digits, utf8_anchor, req_2byte) = extract_fast_anchor(&norm);
         branches.last_mut().unwrap().push(SearchAtom::Term {
             raw: val_part.to_string(),
             norm,
             col_idx,
             negated,
             ascii_needle,
+            ascii_has_digits,
             utf8_anchor,
+            req_2byte,
         });
     }
 
     branches.into_iter().filter(|b| !b.is_empty()).collect()
+}
+
+#[inline]
+fn find_unquoted_col_slice(line: &[u8], delim: u8, target_col: usize) -> Option<&[u8]> {
+    let mut col = 0usize;
+    let mut start = 0usize;
+    for (i, &b) in line.iter().enumerate() {
+        if b == delim {
+            if col == target_col {
+                let mut slice = &line[start..i];
+                while slice.ends_with(b"\r") {
+                    slice = &slice[..slice.len() - 1];
+                }
+                return Some(slice);
+            }
+            col += 1;
+            start = i + 1;
+        }
+    }
+    if col == target_col {
+        let mut slice = &line[start..];
+        while slice.ends_with(b"\r") {
+            slice = &slice[..slice.len() - 1];
+        }
+        return Some(slice);
+    }
+    None
+}
+
+#[inline]
+fn normalize_into_buf(s: &str, case_sensitive: bool, out: &mut String) {
+    out.clear();
+    let lower_owned;
+    let src = if case_sensitive {
+        s
+    } else {
+        lower_owned = s.to_lowercase();
+        lower_owned.as_str()
+    };
+    let mut prev_space = false;
+    for ch in src.chars() {
+        // Fast ASCII pass inside normalize loop
+        if ch.is_ascii() {
+            if ch == ' ' || ch == '\t' {
+                if !prev_space && !out.is_empty() {
+                    out.push(' ');
+                    prev_space = true;
+                }
+            } else if ch != '\r' {
+                prev_space = false;
+                out.push(ch);
+            }
+            continue;
+        }
+        let before = out.len();
+        crate::text::fold_presentation_and_ligature(ch, out);
+        if out.len() > before {
+            // Check if folded to single space
+            if &out[before..] == " " {
+                if prev_space || before == 0 {
+                    out.truncate(before);
+                } else {
+                    prev_space = true;
+                }
+            } else {
+                prev_space = false;
+            }
+        }
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
 }
 
 fn line_matches_atoms(
@@ -1077,28 +1513,52 @@ fn line_matches_atoms(
     branches: &[Vec<SearchAtom>],
     case_sensitive: bool,
     whole_word: bool,
+    scratch: &mut SearchScratch,
 ) -> Option<Vec<String>> {
-    // 1. Raw-byte prefilter per OR-branch (only if file is UTF-8; skip raw prefilter for Win1256)
-    let mut any_branch_possible = is_win1256;
-    if !is_win1256 {
+    // 1. Ultra-fast zero-alloc raw-byte prefilter per OR-branch (UTF-8 files)
+    let can_utf8_prefilter = !is_win1256;
+    let mut any_branch_possible = !can_utf8_prefilter;
+    let mut line_checked_utf8_digits: Option<bool> = None;
+
+    if can_utf8_prefilter {
         for branch in branches {
             let mut possible = true;
             for atom in branch {
                 if let SearchAtom::Term {
                     negated: false,
                     ascii_needle,
+                    ascii_has_digits,
                     utf8_anchor,
+                    req_2byte,
                     ..
                 } = atom
                 {
                     if let Some(needle) = ascii_needle {
-                        if !find_subslice_icase(line_bytes, needle) {
+                        if *ascii_has_digits {
+                            let has_non_ascii_d = *line_checked_utf8_digits
+                                .get_or_insert_with(|| has_persian_or_arabic_digits(line_bytes));
+                            if !has_non_ascii_d && !find_subslice_icase(line_bytes, needle) {
+                                possible = false;
+                                break;
+                            }
+                        } else if !find_subslice_icase(line_bytes, needle) {
                             possible = false;
                             break;
                         }
-                    } else if let Some(anchor) = utf8_anchor {
-                        if !find_subslice_exact(line_bytes, anchor) {
-                            possible = false;
+                    } else {
+                        if let Some(anchor) = utf8_anchor {
+                            if !find_subslice_exact(line_bytes, anchor) {
+                                possible = false;
+                                break;
+                            }
+                        }
+                        for &pair in req_2byte {
+                            if !find_2byte_exact(line_bytes, pair) {
+                                possible = false;
+                                break;
+                            }
+                        }
+                        if !possible {
                             break;
                         }
                     }
@@ -1115,7 +1575,77 @@ fn line_matches_atoms(
         return None;
     }
 
-    // 2. Parse cells once
+    // 2. Zero-alloc column / line normalized precheck on unquoted UTF-8 CSV lines
+    if !is_win1256 && delim != 0 && !line_bytes.contains(&b'"') {
+        if let Ok(line_str) = std::str::from_utf8(line_bytes) {
+            let has_non_term = branches.iter().any(|b| {
+                b.iter().any(|a| !matches!(a, SearchAtom::Term { .. }))
+            });
+            if !has_non_term {
+                let mut any_fast_ok = false;
+                for branch in branches {
+                    // Quick column-only fast check or whole-line norm check
+                    let has_only_pos = branch
+                        .iter()
+                        .all(|a| matches!(a, SearchAtom::Term { negated: false, .. }));
+                    if has_only_pos {
+                        let mut br_ok = true;
+                        for atom in branch {
+                            if let SearchAtom::Term { norm, raw, col_idx, .. } = atom {
+                                let target_s = if case_sensitive {
+                                    normalize_text(raw)
+                                } else {
+                                    norm.clone()
+                                };
+                                let t = target_s.as_str();
+                                if let Some(ci) = col_idx {
+                                    if let Some(cbytes) = find_unquoted_col_slice(line_bytes, delim, *ci) {
+                                        if let Ok(cs) = std::str::from_utf8(cbytes) {
+                                            normalize_into_buf(cs, case_sensitive, &mut scratch.cell_norm);
+                                            let c = scratch.cell_norm.as_str();
+                                            let m = if whole_word {
+                                                c == t || c.split_whitespace().any(|w| w == t)
+                                            } else {
+                                                c.contains(t)
+                                            };
+                                            if !m {
+                                                br_ok = false;
+                                                break;
+                                            }
+                                            continue;
+                                        }
+                                    }
+                                    br_ok = false;
+                                    break;
+                                } else {
+                                    if scratch.norm_line.is_empty() {
+                                        normalize_into_buf(line_str, case_sensitive, &mut scratch.norm_line);
+                                    }
+                                    if !scratch.norm_line.contains(t) {
+                                        br_ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if br_ok {
+                            any_fast_ok = true;
+                            break;
+                        }
+                    } else {
+                        any_fast_ok = true;
+                        break;
+                    }
+                }
+                scratch.norm_line.clear();
+                if !any_fast_ok {
+                    return None;
+                }
+            }
+        }
+    }
+
+    // 3. Full cell parsing (reached only for matching candidates or complex queries)
     let cells = parse_csv_row(line_bytes, delim, is_win1256);
     let cells_norm: Vec<String> = cells
         .iter()
@@ -1241,79 +1771,103 @@ fn resolve_row_number(idx: &BigFileIndex, target_byte_offset: u64) -> u64 {
     base_row + rows
 }
 
-/// Parallel multi-threaded search across one or multiple multi-GB files!
-pub fn search_big_files(
-    paths: &[String],
-    cache_dir: &str,
-    query: &str,
-    col_filter: &str,
+struct SearchActiveGuard;
+impl Drop for SearchActiveGuard {
+    fn drop(&mut self) {
+        SEARCH_ACTIVE.store(false, Ordering::SeqCst);
+    }
+}
+
+fn merge_bloom_blocks_to_chunks(
+    blocks: &[u64],
+    data_start: u64,
+    file_size: u64,
+) -> Vec<(u64, u64)> {
+    let mut spans = Vec::with_capacity(blocks.len());
+    let mut i = 0usize;
+    while i < blocks.len() {
+        let b_start = (blocks[i] * BLOOM_BLOCK_BYTES).max(data_start);
+        if b_start >= file_size {
+            i += 1;
+            continue;
+        }
+        let mut last_b = blocks[i];
+        while i + 1 < blocks.len() {
+            let next_b = blocks[i + 1];
+            let next_end = ((next_b + 1) * BLOOM_BLOCK_BYTES).min(file_size);
+            if next_b == last_b + 1 && next_end.saturating_sub(b_start) <= SEARCH_CHUNK_BYTES {
+                last_b = next_b;
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        let b_end = ((last_b + 1) * BLOOM_BLOCK_BYTES).min(file_size);
+        if b_end > b_start {
+            spans.push((b_start, b_end));
+        }
+        i += 1;
+    }
+    spans
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_chunk_list(
+    chunk_list: &[(usize, u64, u64)],
+    indexes: &[Arc<BigFileIndex>],
+    branches_per_file: &[Vec<Vec<SearchAtom>>],
     case_sensitive: bool,
     whole_word: bool,
-    regex_mode: bool,
-    max_results: usize,
-) -> Result<(Vec<BigSearchHit>, u64), String> {
-    CANCEL_SEARCH.store(false, Ordering::SeqCst);
-    if query.trim().is_empty() || paths.is_empty() {
-        return Ok((Vec::new(), 0));
+    effective_limit: usize,
+    per_file_cap: usize,
+    global_hits: &AtomicUsize,
+    file_hit_counts: &[AtomicUsize],
+    bytes_scanned: &AtomicU64,
+    all_hits: &Mutex<Vec<BigSearchHit>>,
+    deferred: Option<&Mutex<Vec<(usize, u64, u64)>>>,
+) {
+    if chunk_list.is_empty() {
+        return;
     }
-
-    let mut indexes = Vec::with_capacity(paths.len());
-    for p in paths {
-        indexes.push(open_big_file(p, cache_dir)?);
-    }
-
-    // Build chunk list across all selected files: (file_idx, chunk_start, chunk_end)
-    let mut chunks: Vec<(usize, u64, u64)> = Vec::new();
-    for (f_idx, idx) in indexes.iter().enumerate() {
-        let mut off = idx.data_start_offset;
-        while off < idx.file_size {
-            let end = (off + SEARCH_CHUNK_BYTES).min(idx.file_size);
-            chunks.push((f_idx, off, end));
-            off = end;
-        }
-    }
-
-    let branches_per_file: Vec<Vec<Vec<SearchAtom>>> = indexes
-        .iter()
-        .map(|idx| parse_big_query(query, &idx.headers, col_filter, regex_mode))
-        .collect();
-
-    if branches_per_file.iter().all(|b| b.is_empty()) {
-        return Ok((Vec::new(), 0));
-    }
-
     let next_chunk = AtomicUsize::new(0);
-    let hit_counter = AtomicUsize::new(0);
-    let bytes_scanned = AtomicU64::new(0);
-    let all_hits: Mutex<Vec<BigSearchHit>> = Mutex::new(Vec::with_capacity(max_results.min(2048)));
     let workers = thread::available_parallelism()
         .map(|n| n.get().clamp(2, 12))
-        .unwrap_or(4);
+        .unwrap_or(4)
+        .min(chunk_list.len().max(1));
 
     thread::scope(|s| {
         for _ in 0..workers {
             s.spawn(|| {
-                let mut local_hits: Vec<BigSearchHit> = Vec::new();
                 let mut buf = Vec::with_capacity(SEARCH_CHUNK_BYTES as usize + 65536);
+                let mut scratch = SearchScratch::default();
 
                 loop {
                     if CANCEL_SEARCH.load(Ordering::Relaxed)
-                        || hit_counter.load(Ordering::Relaxed) >= max_results
+                        || global_hits.load(Ordering::Relaxed) >= effective_limit
                     {
                         break;
                     }
                     let c_idx = next_chunk.fetch_add(1, Ordering::Relaxed);
-                    if c_idx >= chunks.len() {
+                    if c_idx >= chunk_list.len() {
                         break;
                     }
-                    let (f_idx, raw_start, raw_end) = chunks[c_idx];
+                    let (f_idx, raw_start, raw_end) = chunk_list[c_idx];
+                    if file_hit_counts[f_idx].load(Ordering::Relaxed) >= per_file_cap {
+                        if let Some(def) = deferred {
+                            def.lock().unwrap().push((f_idx, raw_start, raw_end));
+                        }
+                        continue;
+                    }
+
                     let idx = &indexes[f_idx];
                     let branches = &branches_per_file[f_idx];
                     if branches.is_empty() {
                         continue;
                     }
 
-                    let Ok(mut f) = File::open(&idx.path) else { continue };
+                    let Ok(mut f) = File::open(&idx.path) else {
+                        continue;
+                    };
                     let mut start = raw_start;
                     // Align chunk start: if not at data_start_offset, skip partial first line
                     if start > idx.data_start_offset {
@@ -1323,7 +1877,9 @@ pub fn search_big_files(
                         let mut skip_buf = [0u8; 4096];
                         let mut found_nl = false;
                         loop {
-                            let Ok(n) = f.read(&mut skip_buf) else { break };
+                            let Ok(n) = f.read(&mut skip_buf) else {
+                                break;
+                            };
                             if n == 0 {
                                 start = idx.file_size;
                                 break;
@@ -1346,11 +1902,10 @@ pub fn search_big_files(
                     if start >= raw_end {
                         continue;
                     }
-
                     if f.seek(SeekFrom::Start(start)).is_err() {
                         continue;
                     }
-                    // Read chunk + up to 64KB tail to finish last line cleanly
+
                     let read_len = ((raw_end - start) as usize) + 65536;
                     buf.resize(read_len, 0);
                     let mut total_read = 0usize;
@@ -1364,6 +1919,7 @@ pub fn search_big_files(
                     if total_read == 0 {
                         continue;
                     }
+
                     let slice = &buf[..total_read];
                     let target_local_end = (raw_end - start) as usize;
                     let effective_end = if target_local_end >= total_read {
@@ -1375,14 +1931,22 @@ pub fn search_big_files(
                         }
                     };
 
-                    bytes_scanned.fetch_add(effective_end as u64, Ordering::Relaxed);
                     let scan_slice = &slice[..effective_end];
                     let mut pos = 0usize;
+                    let mut chunk_hits: Vec<BigSearchHit> = Vec::new();
+                    let mut paused_at: Option<u64> = None;
 
                     while pos < scan_slice.len() {
                         if CANCEL_SEARCH.load(Ordering::Relaxed)
-                            || hit_counter.load(Ordering::Relaxed) >= max_results
+                            || global_hits.load(Ordering::Relaxed) >= effective_limit
                         {
+                            break;
+                        }
+                        if file_hit_counts[f_idx].load(Ordering::Relaxed) >= per_file_cap {
+                            let abs_pause = start + pos as u64;
+                            if abs_pause < raw_end {
+                                paused_at = Some(abs_pause);
+                            }
                             break;
                         }
                         let line_end = match scan_slice[pos..].iter().position(|&b| b == b'\n') {
@@ -1398,48 +1962,272 @@ pub fn search_big_files(
                                 branches,
                                 case_sensitive,
                                 whole_word,
+                                &mut scratch,
                             ) {
-                                if idx.is_jsonl {
-                                    cells = format_row_cells(line_bytes, idx);
-                                } else if cells.len() < idx.headers.len() {
-                                    cells.resize(idx.headers.len(), String::new());
+                                let prev_file = file_hit_counts[f_idx].fetch_add(1, Ordering::Relaxed);
+                                if prev_file >= per_file_cap {
+                                    file_hit_counts[f_idx].fetch_sub(1, Ordering::Relaxed);
+                                    let abs_pause = start + pos as u64;
+                                    if abs_pause < raw_end {
+                                        paused_at = Some(abs_pause);
+                                    }
+                                    break;
                                 }
-                                let prev = hit_counter.fetch_add(1, Ordering::Relaxed);
-                                if prev < max_results {
+                                let prev = global_hits.fetch_add(1, Ordering::Relaxed);
+                                if prev < effective_limit {
+                                    if idx.is_jsonl {
+                                        cells = format_row_cells(line_bytes, idx);
+                                    } else if cells.len() < idx.headers.len() {
+                                        cells.resize(idx.headers.len(), String::new());
+                                    }
                                     let abs_byte = start + pos as u64;
                                     let row_num = if idx.fully_indexed {
                                         resolve_row_number(idx, abs_byte)
                                     } else {
-                                        // Approximate row number if sparse index isn't built yet
                                         let rel_bytes = abs_byte.saturating_sub(idx.data_start_offset);
-                                        let avg = (idx.file_size.saturating_sub(idx.data_start_offset) / idx.total_rows.max(1)).max(24);
+                                        let avg = (idx.file_size.saturating_sub(idx.data_start_offset)
+                                            / idx.total_rows.max(1))
+                                        .max(24);
                                         rel_bytes / avg
                                     };
-                                    local_hits.push(BigSearchHit {
+                                    chunk_hits.push(BigSearchHit {
                                         file_idx: f_idx,
                                         row_number: row_num,
                                         byte_offset: abs_byte,
                                         cells,
                                     });
                                 } else {
+                                    global_hits.fetch_sub(1, Ordering::Relaxed);
+                                    file_hit_counts[f_idx].fetch_sub(1, Ordering::Relaxed);
                                     break;
                                 }
                             }
                         }
                         pos = line_end + 1;
                     }
-                }
 
-                if !local_hits.is_empty() {
-                    all_hits.lock().unwrap().append(&mut local_hits);
+                    let consumed = if paused_at.is_some() {
+                        pos as u64
+                    } else {
+                        effective_end as u64
+                    };
+                    bytes_scanned.fetch_add(consumed, Ordering::Relaxed);
+                    SEARCH_BYTES_DONE.fetch_add(consumed, Ordering::Relaxed);
+
+                    if let (Some(abs_p), Some(def)) = (paused_at, deferred) {
+                        def.lock().unwrap().push((f_idx, abs_p, raw_end));
+                    }
+
+                    if !chunk_hits.is_empty() {
+                        let add_cnt = chunk_hits.len() as u64;
+                        {
+                            let mut live = live_state().lock().unwrap();
+                            if f_idx < live.per_file_hits.len() {
+                                live.per_file_hits[f_idx] += add_cnt;
+                            }
+                            live.hits.extend(chunk_hits.iter().cloned());
+                        }
+                        all_hits.lock().unwrap().append(&mut chunk_hits);
+                    }
                 }
             });
         }
     });
+}
+
+/// Parallel multi-threaded search across one or multiple multi-GB files!
+/// Searches all files concurrently in round-robin order with Block-Bloom pruning & live hit streaming.
+/// `max_results == 0` searches without limit (Unlimited).
+pub fn search_big_files(
+    paths: &[String],
+    cache_dir: &str,
+    query: &str,
+    col_filter: &str,
+    case_sensitive: bool,
+    whole_word: bool,
+    regex_mode: bool,
+    max_results: usize,
+) -> Result<(Vec<BigSearchHit>, u64), String> {
+    CANCEL_SEARCH.store(false, Ordering::SeqCst);
+    SEARCH_BYTES_DONE.store(0, Ordering::Relaxed);
+    SEARCH_BYTES_TOTAL.store(0, Ordering::Relaxed);
+
+    if query.trim().is_empty() || paths.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+
+    let effective_limit = if max_results == 0 { usize::MAX } else { max_results };
+    let gen_id = SEARCH_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    SEARCH_ACTIVE.store(true, Ordering::SeqCst);
+    let _active_guard = SearchActiveGuard;
+
+    {
+        let mut live = live_state().lock().unwrap();
+        live.gen_id = gen_id;
+        live.bloom_used = false;
+        live.blocks_skipped = 0;
+        live.blocks_total = 0;
+        live.per_file_hits = vec![0; paths.len()];
+        live.hits.clear();
+    }
+
+    let mut indexes = Vec::with_capacity(paths.len());
+    for p in paths {
+        indexes.push(open_big_file(p, cache_dir)?);
+    }
+
+    let branches_per_file: Vec<Vec<Vec<SearchAtom>>> = indexes
+        .iter()
+        .map(|idx| parse_big_query(query, &idx.headers, col_filter, regex_mode))
+        .collect();
+
+    if branches_per_file.iter().all(|b| b.is_empty()) {
+        return Ok((Vec::new(), 0));
+    }
+
+    // Build chunk list per file (Bloom-pruned when .dblm exists & query allows, otherwise 8 MB chunks)
+    let mut file_chunks: Vec<Vec<(u64, u64)>> = Vec::with_capacity(indexes.len());
+    let mut bloom_used = false;
+    let mut total_blocks_all = 0u64;
+    let mut skipped_blocks_all = 0u64;
+    let mut total_bytes_to_scan = 0u64;
+
+    for (f_idx, idx) in indexes.iter().enumerate() {
+        let branches = &branches_per_file[f_idx];
+        if branches.is_empty() {
+            file_chunks.push(Vec::new());
+            continue;
+        }
+
+        let mut pruned_spans: Option<Vec<(u64, u64)>> = None;
+        if !regex_mode && idx.has_bloom && !cache_dir.is_empty() {
+            let mut branch_slots: Vec<Vec<u16>> = Vec::with_capacity(branches.len());
+            for br in branches {
+                let mut slots = Vec::new();
+                for atom in br {
+                    if let SearchAtom::Term {
+                        negated: false,
+                        norm,
+                        ..
+                    } = atom
+                    {
+                        slots.extend(bloom::extract_term_bloom_slots(norm, idx.delimiter));
+                    }
+                }
+                slots.sort_unstable();
+                slots.dedup();
+                branch_slots.push(slots);
+            }
+            if let Some((cand_blocks, tot_blks)) = bloom::query_bloom_candidates(
+                cache_dir,
+                &idx.path,
+                idx.file_size,
+                idx.mtime_secs,
+                &branch_slots,
+            ) {
+                bloom_used = true;
+                total_blocks_all += tot_blks;
+                skipped_blocks_all += tot_blks.saturating_sub(cand_blocks.len() as u64);
+                pruned_spans = Some(merge_bloom_blocks_to_chunks(
+                    &cand_blocks,
+                    idx.data_start_offset,
+                    idx.file_size,
+                ));
+            }
+        }
+
+        let spans = match pruned_spans {
+            Some(s) => s,
+            None => {
+                let mut v = Vec::new();
+                let mut off = idx.data_start_offset;
+                while off < idx.file_size {
+                    let end = (off + SEARCH_CHUNK_BYTES).min(idx.file_size);
+                    v.push((off, end));
+                    off = end;
+                }
+                v
+            }
+        };
+        for &(s, e) in &spans {
+            total_bytes_to_scan += e.saturating_sub(s);
+        }
+        file_chunks.push(spans);
+    }
+
+    SEARCH_BYTES_TOTAL.store(total_bytes_to_scan, Ordering::Relaxed);
+    {
+        let mut live = live_state().lock().unwrap();
+        live.bloom_used = bloom_used;
+        live.blocks_skipped = skipped_blocks_all;
+        live.blocks_total = total_blocks_all;
+    }
+
+    // Round-robin interleave chunks across ALL files so every selected file runs simultaneously & fairly
+    let max_c = file_chunks.iter().map(|v| v.len()).max().unwrap_or(0);
+    let mut interleaved: Vec<(usize, u64, u64)> = Vec::new();
+    for c in 0..max_c {
+        for (f_idx, fchunks) in file_chunks.iter().enumerate() {
+            if c < fchunks.len() {
+                interleaved.push((f_idx, fchunks[c].0, fchunks[c].1));
+            }
+        }
+    }
+
+    let global_hits = AtomicUsize::new(0);
+    let file_hit_counts: Vec<AtomicUsize> = (0..indexes.len()).map(|_| AtomicUsize::new(0)).collect();
+    let bytes_scanned = AtomicU64::new(0);
+    let all_hits: Mutex<Vec<BigSearchHit>> = Mutex::new(Vec::with_capacity(effective_limit.min(4096)));
+
+    let soft_cap = if effective_limit == usize::MAX || indexes.len() <= 1 {
+        effective_limit
+    } else {
+        (effective_limit / indexes.len()).max(1).min(effective_limit)
+    };
+
+    let deferred: Mutex<Vec<(usize, u64, u64)>> = Mutex::new(Vec::new());
+    execute_chunk_list(
+        &interleaved,
+        &indexes,
+        &branches_per_file,
+        case_sensitive,
+        whole_word,
+        effective_limit,
+        soft_cap,
+        &global_hits,
+        &file_hit_counts,
+        &bytes_scanned,
+        &all_hits,
+        Some(&deferred),
+    );
+
+    // Round 2: if other files had fewer matches and we still haven't reached effective_limit, scan deferred slices
+    let rem_chunks = deferred.into_inner().unwrap();
+    if !rem_chunks.is_empty()
+        && !CANCEL_SEARCH.load(Ordering::Relaxed)
+        && global_hits.load(Ordering::Relaxed) < effective_limit
+    {
+        execute_chunk_list(
+            &rem_chunks,
+            &indexes,
+            &branches_per_file,
+            case_sensitive,
+            whole_word,
+            effective_limit,
+            effective_limit,
+            &global_hits,
+            &file_hit_counts,
+            &bytes_scanned,
+            &all_hits,
+            None,
+        );
+    }
 
     let mut hits = all_hits.into_inner().unwrap();
     hits.sort_by(|a, b| a.file_idx.cmp(&b.file_idx).then(a.byte_offset.cmp(&b.byte_offset)));
-    hits.truncate(max_results);
+    if effective_limit < usize::MAX {
+        hits.truncate(effective_limit);
+    }
 
     Ok((hits, bytes_scanned.load(Ordering::Relaxed)))
 }
@@ -1492,7 +2280,7 @@ mod tests {
 
         // Regex search
         let (rhits, _) = search_big_files(
-            &[p_str],
+            &[p_str.clone()],
             &c_str,
             r"0921\d+",
             "MOBILE",
@@ -1504,6 +2292,74 @@ mod tests {
         .unwrap();
         assert_eq!(rhits.len(), 1);
         assert_eq!(rhits[0].row_number, 3456);
+
+        // Build Block-Bloom accelerator (.dblm) and verify Bloom-accelerated search
+        let b_idx = build_sparse_and_bloom(&p_str, &c_str).unwrap();
+        assert!(b_idx.has_bloom);
+        let (bhits, _) = search_big_files(
+            &[p_str.clone()],
+            &c_str,
+            "افسانه جابریان",
+            "",
+            false,
+            false,
+            false,
+            50,
+        )
+        .unwrap();
+        assert_eq!(bhits.len(), 1);
+        assert_eq!(bhits[0].row_number, 3456);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_multifile_fairness_unlimited_and_bloom_skip() {
+        let dir = std::env::temp_dir().join("docsift_bigdata_multi_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut paths = Vec::new();
+        for f in 0..3 {
+            let fp = dir.join(format!("db_{f}.csv"));
+            let mut body = String::from("ID,NAME,CITY,PHONE\r\n");
+            // Create > 1.2 MB per file (>= 3 Bloom blocks of 512 KB) so Bloom actually skips blocks!
+            for r in 0..22000 {
+                if r == 15000 + f {
+                    body.push_str(&format!("{},نرگس رادمهر,کرمانشاه,0999777{:04}\r\n", r, f));
+                } else if r % 10 == 0 {
+                    body.push_str(&format!("{},مشترک هدف تست {},تهران,0912000{:04}\r\n", r, r, f));
+                } else {
+                    body.push_str(&format!("{},کاربر عادی شماره {} با متن اضافه برای حجم,اصفهان,09131112233\r\n", r, r));
+                }
+            }
+            fs::write(&fp, body.as_bytes()).unwrap();
+            paths.push(fp.to_string_lossy().into_owned());
+        }
+        let c_str = dir.to_string_lossy().into_owned();
+
+        // Build Bloom on all 3 files
+        for p in &paths {
+            let idx = build_sparse_and_bloom(p, &c_str).unwrap();
+            assert!(idx.has_bloom);
+        }
+
+        // Fair multi-file check: "مشترک هدف" hits 2,200 rows in EVERY file.
+        // With max_results = 60 across 3 files, ALL 3 files must be represented!
+        let (fair_hits, _) = search_big_files(&paths, &c_str, "مشترک هدف", "", false, false, false, 60).unwrap();
+        assert_eq!(fair_hits.len(), 60);
+        let c0 = fair_hits.iter().filter(|h| h.file_idx == 0).count();
+        let c1 = fair_hits.iter().filter(|h| h.file_idx == 1).count();
+        let c2 = fair_hits.iter().filter(|h| h.file_idx == 2).count();
+        assert!(c0 > 0 && c1 > 0 && c2 > 0, "expected all 3 files represented: {c0}/{c1}/{c2}");
+
+        // Unlimited check (max_results == 0): must find all 3 unique rows and skip non-matching blocks!
+        let (unlim, _) = search_big_files(&paths, &c_str, "رادمهر 0999777", "", false, false, false, 0).unwrap();
+        assert_eq!(unlim.len(), 3);
+        let snap = poll_big_search(0);
+        assert!(snap.bloom_used);
+        assert!(snap.blocks_skipped > 0, "skipped={} total={}", snap.blocks_skipped, snap.blocks_total);
+        assert_eq!(snap.per_file_hits, vec![1, 1, 1]);
 
         let _ = fs::remove_dir_all(&dir);
     }

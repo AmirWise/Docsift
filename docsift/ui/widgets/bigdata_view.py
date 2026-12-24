@@ -4,22 +4,27 @@ from __future__ import annotations
 import csv
 import io
 import json
+import time
 from collections import OrderedDict
 from pathlib import Path
 
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSize, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QAction, QContextMenuEvent, QKeyEvent
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, QPointF, QRectF, QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtGui import (
+    QAction, QColor, QContextMenuEvent, QFont, QFontMetrics, QKeyEvent, QPainter,
+    QTextCharFormat, QTextLayout, QTextOption,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QComboBox, QFileDialog, QFrame, QHBoxLayout,
     QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QMessageBox,
-    QProgressBar, QPushButton, QSplitter, QStackedWidget, QTableView, QTableWidget,
-    QTableWidgetItem, QToolButton, QVBoxLayout, QWidget,
+    QProgressBar, QPushButton, QSplitter, QStackedWidget, QStyle, QStyledItemDelegate,
+    QStyleOptionViewItem, QTableView, QTableWidget, QTableWidgetItem, QToolButton,
+    QVBoxLayout, QWidget,
 )
 
 from ...bigdata import (
     BIGDATA_EXTENSIONS, BigFileMeta, BigSearchHit, BigSearchResponse,
     big_index_progress, cancel_big_index, cancel_big_search, open_big_file,
-    read_big_rows, search_big_files,
+    poll_big_search, read_big_rows, search_big_files,
 )
 from ...i18n import tr
 from ...utils import human_size
@@ -116,6 +121,18 @@ class BigSearchModel(QAbstractTableModel):
         self._multi_file = multi_file
         self.endResetModel()
 
+    def append_hits(self, new_hits: list[BigSearchHit], headers: list[str], multi_file: bool) -> None:
+        if not new_hits:
+            return
+        if not self._headers:
+            self.set_results(list(new_hits), headers, multi_file)
+            return
+        first = len(self._hits)
+        last = first + len(new_hits) - 1
+        self.beginInsertRows(QModelIndex(), first, last)
+        self._hits.extend(new_hits)
+        self.endInsertRows()
+
     def clear(self) -> None:
         self.set_results([], [], False)
 
@@ -169,17 +186,124 @@ class BigSearchModel(QAbstractTableModel):
         return self._headers[idx] if idx < len(self._headers) else ""
 
 
+_HL_TRANS = str.maketrans({
+    "ي": "ی", "ى": "ی", "ئ": "ی",
+    "ك": "ک", "أ": "ا", "إ": "ا", "آ": "ا", "ٱ": "ا", "ة": "ه", "ۀ": "ه",
+    "۰": "0", "۱": "1", "۲": "2", "۳": "3", "۴": "4",
+    "۵": "5", "۶": "6", "۷": "7", "۸": "8", "۹": "9",
+    "٠": "0", "١": "1", "٢": "2", "٣": "3", "٤": "4",
+    "٥": "5", "٦": "6", "٧": "7", "٨": "8", "٩": "9",
+    "\u200c": " ",
+})
+
+
+def _fold_hl(text: str, case_sensitive: bool) -> str:
+    s = text.translate(_HL_TRANS)
+    return s if case_sensitive else s.lower()
+
+
+def _extract_highlight_terms(query: str, case_sensitive: bool) -> list[str]:
+    terms: list[str] = []
+    for tok in query.replace('"', " ").split():
+        if tok in ("OR", "AND") or tok.startswith("-"):
+            continue
+        for sep in (":", "=", ">", "<"):
+            if sep in tok:
+                tok = tok.split(sep, 1)[1]
+                break
+        folded = _fold_hl(tok.strip(), case_sensitive)
+        if len(folded) >= 2 and folded not in terms:
+            terms.append(folded)
+    return terms
+
+
+class _CellHighlightDelegate(QStyledItemDelegate):
+    """Highlights query matches directly inside visible search result cells at 60fps."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._terms: list[str] = []
+        self._case_sensitive = False
+
+    def set_query(self, query: str, case_sensitive: bool) -> None:
+        self._case_sensitive = case_sensitive
+        self._terms = _extract_highlight_terms(query, case_sensitive)
+
+    def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex) -> None:
+        if not self._terms:
+            super().paint(painter, option, index)
+            return
+        text = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
+        if not text:
+            super().paint(painter, option, index)
+            return
+
+        folded = _fold_hl(text, self._case_sensitive)
+        spans: list[tuple[int, int]] = []
+        if len(folded) == len(text):
+            for t in self._terms:
+                pos = 0
+                while True:
+                    idx = folded.find(t, pos)
+                    if idx == -1:
+                        break
+                    spans.append((idx, len(t)))
+                    pos = idx + len(t)
+        if not spans:
+            super().paint(painter, option, index)
+            return
+
+        pal = theme.current()
+        painter.save()
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        opt.text = ""
+        style = opt.widget.style() if opt.widget else QApplication.style()
+        style.drawControl(QStyle.ControlElement.CE_ItemViewItem, opt, painter, opt.widget)
+
+        text_rect = style.subElementRect(QStyle.SubElement.SE_ItemViewItemText, opt, opt.widget)
+        layout = QTextLayout(text, opt.font)
+        topt = QTextOption(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
+        topt.setWrapMode(QTextOption.WrapMode.NoWrap)
+        layout.setTextOption(topt)
+
+        hl_fmt = QTextCharFormat()
+        hl_fmt.setBackground(QColor(pal.highlight_bg))
+        hl_fmt.setForeground(QColor(pal.highlight_fg))
+        hl_fmt.setFontWeight(QFont.Weight.Bold)
+        ranges = []
+        for s, length in spans:
+            r = QTextLayout.FormatRange()
+            r.start = s
+            r.length = length
+            r.format = hl_fmt
+            ranges.append(r)
+        layout.setFormats(ranges)
+        layout.beginLayout()
+        line = layout.createLine()
+        if line.isValid():
+            line.setLineWidth(max(100, text_rect.width()))
+        layout.endLayout()
+
+        y_off = text_rect.top() + max(0.0, (text_rect.height() - QFontMetrics(opt.font).height()) / 2.0)
+        painter.setClipRect(text_rect)
+        painter.setPen(QColor(pal.text))
+        layout.draw(painter, QPointF(text_rect.left() + 2, y_off))
+        painter.restore()
+
+
 class _BigIndexWorker(QThread):
     completed = Signal(object)  # BigFileMeta
     failed = Signal(str)
 
-    def __init__(self, path: str, parent=None) -> None:
+    def __init__(self, path: str, build_bloom: bool = False, parent=None) -> None:
         super().__init__(parent)
         self.path = path
+        self.build_bloom = build_bloom
 
     def run(self) -> None:
         try:
-            meta = open_big_file(self.path, build_full=True)
+            meta = open_big_file(self.path, build_full=True, build_bloom=self.build_bloom)
         except Exception as exc:
             self.failed.emit(str(exc))
             return
@@ -242,8 +366,14 @@ class BigDataView(QWidget):
     """Full workspace for browsing and searching multi-GB CSV/TSV/JSONL/Log/SQL databases."""
 
     paths_changed = Signal(list)
+    limit_changed = Signal(int)
 
-    def __init__(self, initial_paths: list[str] | None = None, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        initial_paths: list[str] | None = None,
+        default_limit: int = 5000,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
         self._files: dict[str, BigFileMeta] = {}
         self._active_path: str | None = None
@@ -251,6 +381,12 @@ class BigDataView(QWidget):
         self._mode = "browse"  # "browse" | "search"
         self._index_worker: _BigIndexWorker | None = None
         self._search_worker: _BigSearchWorker | None = None
+        self._bloom_queue: list[str] = []
+        self._search_targets: list[str] = []
+        self._search_headers: list[str] = []
+        self._stream_hits_seen = 0
+        self._search_t0 = 0.0
+        self._file_hit_badges: dict[str, int] = {}
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -295,8 +431,18 @@ class BigDataView(QWidget):
         self.regex_btn.setToolTip(tr("mode_regex"))
 
         self.limit_combo = QComboBox(top_frame)
-        for lim in (500, 2000, 10000, 50000):
+        self.limit_combo.addItem(tr("bd_limit_all"), 0)
+        for lim in (500, 2000, 5000, 20000, 100000):
             self.limit_combo.addItem(f"Max {lim:,}", lim)
+        lim_idx = self.limit_combo.findData(int(default_limit))
+        if lim_idx >= 0:
+            self.limit_combo.setCurrentIndex(lim_idx)
+        else:
+            self.limit_combo.addItem(f"Max {int(default_limit):,}", int(default_limit))
+            self.limit_combo.setCurrentIndex(self.limit_combo.count() - 1)
+        self.limit_combo.currentIndexChanged.connect(
+            lambda: self.limit_changed.emit(int(self.limit_combo.currentData() if self.limit_combo.currentData() is not None else 5000))
+        )
 
         self.search_btn = QPushButton(tr("bd_search_btn"), top_frame)
         self.search_btn.setProperty("primary", True)
@@ -376,6 +522,11 @@ class BigDataView(QWidget):
         self.files_list = QListWidget(left_card)
         self.files_list.currentItemChanged.connect(self._on_file_selected)
 
+        self.build_bloom_btn = QPushButton(tr("bd_build_fast_index"), left_card)
+        self.build_bloom_btn.setToolTip(tr("bd_build_fast_tooltip"))
+        self.build_bloom_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.build_bloom_btn.clicked.connect(self.build_all_fast_indexes)
+
         self.cols_lbl = QLabel(tr("bd_columns_heading"), left_card)
         self.cols_lbl.setProperty("role", "section")
         self.cols_list = QListWidget(left_card)
@@ -384,6 +535,7 @@ class BigDataView(QWidget):
         llay.addLayout(open_row)
         llay.addLayout(files_hdr)
         llay.addWidget(self.files_list, 3)
+        llay.addWidget(self.build_bloom_btn)
         llay.addWidget(self.cols_lbl)
         llay.addWidget(self.cols_list, 2)
 
@@ -439,6 +591,8 @@ class BigDataView(QWidget):
         self.search_model = BigSearchModel(self)
         self.search_table = _DataTableView(center_card)
         self.search_table.setModel(self.search_model)
+        self._hl_delegate = _CellHighlightDelegate(self.search_table)
+        self.search_table.setItemDelegate(self._hl_delegate)
         self.search_table.selectionModel().currentRowChanged.connect(self._on_search_row_changed)
         self.search_table.doubleClicked.connect(self._on_search_double_clicked)
         self.search_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -500,6 +654,10 @@ class BigDataView(QWidget):
         self._idx_poll.setInterval(150)
         self._idx_poll.timeout.connect(self._poll_index_progress)
 
+        self._search_poll = QTimer(self)
+        self._search_poll.setInterval(120)
+        self._search_poll.timeout.connect(self._poll_search_progress)
+
         self._current_record: tuple[list[str], list[str]] | None = None
         self.refresh_theme()
 
@@ -530,6 +688,9 @@ class BigDataView(QWidget):
         self.sel_all_btn.setText(tr("bd_select_all"))
         self.sel_none_btn.setText(tr("bd_select_none"))
         self.clear_files_btn.setText(tr("bd_clear_files"))
+        self.build_bloom_btn.setText(tr("bd_build_fast_index"))
+        self.build_bloom_btn.setToolTip(tr("bd_build_fast_tooltip"))
+        self.limit_combo.setItemText(0, tr("bd_limit_all"))
         self.insp_title.setText(tr("bd_inspector_heading"))
         self.copy_json_btn.setText(tr("bd_copy_row_json"))
         self.empty_title.setText(tr("bd_empty_title"))
@@ -597,10 +758,20 @@ class BigDataView(QWidget):
         self.status_lbl.setText("")
         self.paths_changed.emit([])
 
+    def _refresh_file_labels(self) -> None:
+        for i in range(self.files_list.count()):
+            it = self.files_list.item(i)
+            p = it.data(Qt.ItemDataRole.UserRole)
+            meta = self._files.get(p)
+            if meta is not None:
+                it.setText(self._format_file_label(meta, self._file_hit_badges.get(p)))
+
     @staticmethod
-    def _format_file_label(meta: BigFileMeta) -> str:
+    def _format_file_label(meta: BigFileMeta, hit_count: int | None = None) -> str:
         prefix = "" if meta.fully_indexed else "~"
-        return f"{meta.name}  ({human_size(meta.file_size)} · {prefix}{meta.total_rows:,} rows)"
+        bolt = "⚡ " if meta.has_bloom else ""
+        hit_s = f" · {hit_count:,} hits" if hit_count and hit_count > 0 else ""
+        return f"{bolt}{meta.name}\n   {human_size(meta.file_size)} · {prefix}{meta.total_rows:,} rows{hit_s}"
 
     def _check_all_files(self, checked: bool) -> None:
         state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
@@ -671,11 +842,27 @@ class BigDataView(QWidget):
 
     # -- background sparse indexing ------------------------------------------
 
-    def _start_bg_index(self, path: str) -> None:
+    def build_all_fast_indexes(self) -> None:
+        targets = [p for p, m in self._files.items() if not m.has_bloom]
+        if not targets:
+            # Already built for all loaded files
+            return
+        self._bloom_queue = targets
+        self._next_bloom_in_queue()
+
+    def _next_bloom_in_queue(self) -> None:
+        while self._bloom_queue:
+            p = self._bloom_queue.pop(0)
+            m = self._files.get(p)
+            if m and not m.has_bloom:
+                self._start_bg_index(p, build_bloom=True)
+                return
+
+    def _start_bg_index(self, path: str, build_bloom: bool = False) -> None:
         if self._index_worker is not None and self._index_worker.isRunning():
             cancel_big_index()
             self._index_worker.wait(1000)
-        self._index_worker = _BigIndexWorker(path, parent=self)
+        self._index_worker = _BigIndexWorker(path, build_bloom=build_bloom, parent=self)
         self._index_worker.completed.connect(self._on_index_done)
         self._index_worker.failed.connect(self._on_index_failed)
         self.idx_bar.setRange(0, 100)
@@ -701,20 +888,19 @@ class BigDataView(QWidget):
         self.idx_bar.setVisible(False)
         self.idx_cancel_btn.setVisible(False)
         self._files[meta.path] = meta
-        for i in range(self.files_list.count()):
-            it = self.files_list.item(i)
-            if it.data(Qt.ItemDataRole.UserRole) == meta.path:
-                it.setText(self._format_file_label(meta))
-                break
+        self._refresh_file_labels()
         if self._active_path == meta.path:
             self.browse_model.update_row_count(meta)
             if self._mode == "browse":
                 self._update_browse_status(meta)
+        if self._bloom_queue:
+            self._next_bloom_in_queue()
 
     def _on_index_failed(self, msg: str) -> None:
         self._idx_poll.stop()
         self.idx_bar.setVisible(False)
         self.idx_cancel_btn.setVisible(False)
+        self._bloom_queue.clear()
         if msg != "cancelled":
             self.status_lbl.setText(f"{tr('error_prefix')}: {msg}")
 
@@ -759,8 +945,28 @@ class BigDataView(QWidget):
             cancel_big_search()
             self._search_worker.wait(1000)
 
+        active_meta = self._files.get(self._active_path) if self._active_path else None
+        headers = active_meta.headers if active_meta else []
+        if not headers and targets and targets[0] in self._files:
+            headers = self._files[targets[0]].headers
+
+        raw_lim = self.limit_combo.currentData()
+        max_results = 5000 if raw_lim is None else int(raw_lim)
+
+        self._search_targets = targets
+        self._search_headers = headers
+        self._stream_hits_seen = 0
+        self._search_t0 = time.perf_counter()
+        self._file_hit_badges.clear()
+        self._refresh_file_labels()
+        self._hl_delegate.set_query(query, self.case_btn.isChecked())
+        self.search_model.clear()
+
         self.search_btn.setEnabled(False)
         self.cancel_search_btn.setVisible(True)
+        self.idx_bar.setRange(0, 100)
+        self.idx_bar.setValue(0)
+        self.idx_bar.setVisible(True)
         self.status_lbl.setText(tr("bd_searching"))
         self._search_worker = _BigSearchWorker(
             targets,
@@ -769,14 +975,55 @@ class BigDataView(QWidget):
             self.case_btn.isChecked(),
             self.word_btn.isChecked(),
             self.regex_btn.isChecked(),
-            self.limit_combo.currentData() or 500,
+            max_results,
             parent=self,
         )
         self._search_worker.completed.connect(self._on_search_done)
         self._search_worker.failed.connect(self._on_search_failed)
+        self._search_poll.start()
         self._search_worker.start()
 
+    def _poll_search_progress(self) -> None:
+        if not self._search_targets:
+            return
+        snap = poll_big_search(self._search_targets, self._stream_hits_seen)
+        new_hits = snap["new_hits"]
+        self._stream_hits_seen = snap["total_hits"]
+        multi = len(self._search_targets) > 1
+        if new_hits:
+            was_empty = self.search_model.rowCount() == 0
+            self.search_model.append_hits(new_hits, self._search_headers, multi)
+            if was_empty:
+                self._resize_table_columns(
+                    self.search_table, len(self._search_headers) + (2 if multi else 1)
+                )
+                self.table_stack.setCurrentWidget(self.search_table)
+                self.browse_btn.setVisible(True)
+                self.export_btn.setVisible(True)
+
+        pf_hits = snap["per_file_hits"]
+        for i, p in enumerate(self._search_targets):
+            if i < len(pf_hits):
+                self._file_hit_badges[p] = pf_hits[i]
+        self._refresh_file_labels()
+
+        bd = snap["bytes_done"]
+        bt = snap["bytes_total"]
+        if bt > 0:
+            self.idx_bar.setValue(min(100, int((bd * 100) / bt)))
+        dt = max(time.perf_counter() - self._search_t0, 0.01)
+        rate = (bd / (1024 * 1024)) / dt
+        self.status_lbl.setText(tr(
+            "bd_streaming_status",
+            hits=f"{snap['total_hits']:,}",
+            done=human_size(bd),
+            total=human_size(bt),
+            rate=rate,
+        ))
+
     def _on_search_done(self, resp: BigSearchResponse) -> None:
+        self._search_poll.stop()
+        self.idx_bar.setVisible(False)
         self.search_btn.setEnabled(True)
         self.cancel_search_btn.setVisible(False)
         self._last_search = resp
@@ -798,17 +1045,31 @@ class BigDataView(QWidget):
         self.browse_btn.setVisible(True)
         self.export_btn.setVisible(bool(resp.hits))
 
+        for i, p in enumerate(self._search_targets):
+            if i < len(resp.per_file_hits):
+                self._file_hit_badges[p] = resp.per_file_hits[i]
+        self._refresh_file_labels()
+
         hits_txt = f"{len(resp.hits):,}+" if resp.truncated else f"{len(resp.hits):,}"
-        self.status_lbl.setText(tr(
+        status = tr(
             "bd_search_status",
             hits=hits_txt,
             elapsed=f"{resp.elapsed_ms:.1f}",
             scanned=human_size(resp.bytes_scanned),
-        ))
+        )
+        if resp.bloom_used and resp.blocks_total > 0:
+            status += " · " + tr(
+                "bd_bloom_skipped",
+                skipped=f"{resp.blocks_skipped:,}",
+                total=f"{resp.blocks_total:,}",
+            )
+        self.status_lbl.setText(status)
         if resp.hits:
             self.search_table.selectRow(0)
 
     def _on_search_failed(self, msg: str) -> None:
+        self._search_poll.stop()
+        self.idx_bar.setVisible(False)
         self.search_btn.setEnabled(True)
         self.cancel_search_btn.setVisible(False)
         self.status_lbl.setText(f"{tr('error_prefix')}: {msg}")
@@ -952,6 +1213,7 @@ class BigDataView(QWidget):
 
     def shutdown(self) -> None:
         self._idx_poll.stop()
+        self._search_poll.stop()
         cancel_big_index()
         cancel_big_search()
         if self._index_worker is not None and self._index_worker.isRunning():

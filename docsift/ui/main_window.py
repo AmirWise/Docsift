@@ -7,10 +7,13 @@ import logging
 from pathlib import Path
 
 from PySide6.QtCore import QByteArray, QMetaObject, QSize, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QCloseEvent, QDragEnterEvent, QDropEvent, QIcon, QKeySequence, QShortcut
+from PySide6.QtGui import (
+    QAction, QCloseEvent, QColor, QDragEnterEvent, QDropEvent, QIcon, QKeySequence, QPainter, QPixmap, QShortcut,
+)
 from PySide6.QtWidgets import (
-    QApplication, QButtonGroup, QDialog, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QInputDialog, QLabel,
-    QMainWindow, QMessageBox, QPushButton, QSplitter, QStackedWidget, QToolButton, QVBoxLayout, QWidget,
+    QApplication, QButtonGroup, QColorDialog, QDialog, QFileDialog, QFormLayout, QFrame, QHBoxLayout,
+    QInputDialog, QLabel, QMainWindow, QMenu, QMessageBox, QPushButton, QSplitter, QStackedWidget,
+    QToolButton, QVBoxLayout, QWidget,
 )
 
 from .. import APP_NAME, __version__, paths, shell
@@ -119,21 +122,27 @@ class MainWindow(QMainWindow):
         header.addWidget(self.tagline)
         header.addSpacing(14)
 
-        # Workspace mode switcher: Documents vs Big Data / DB
+        # Workspace mode switcher: sleek segmented pill (Documents | Big Data / DB)
         self._app_mode_group = QButtonGroup(central)
         self._app_mode_group.setExclusive(True)
-        self.mode_docs_btn = QToolButton(central)
+        mode_pill = QFrame(central)
+        mode_pill.setProperty("card", True)
+        mp_lay = QHBoxLayout(mode_pill)
+        mp_lay.setContentsMargins(3, 3, 3, 3)
+        mp_lay.setSpacing(2)
+
+        self.mode_docs_btn = QToolButton(mode_pill)
         self.mode_docs_btn.setText(tr("mode_documents"))
         self.mode_docs_btn.setCheckable(True)
         self.mode_docs_btn.setChecked(True)
-        self.mode_docs_btn.setProperty("mode", True)
+        self.mode_docs_btn.setProperty("segment", True)
         self.mode_docs_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.mode_docs_btn.setCursor(Qt.CursorShape.PointingHandCursor)
 
-        self.mode_bigdata_btn = QToolButton(central)
+        self.mode_bigdata_btn = QToolButton(mode_pill)
         self.mode_bigdata_btn.setText(tr("mode_bigdata"))
         self.mode_bigdata_btn.setCheckable(True)
-        self.mode_bigdata_btn.setProperty("mode", True)
+        self.mode_bigdata_btn.setProperty("segment", True)
         self.mode_bigdata_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.mode_bigdata_btn.setCursor(Qt.CursorShape.PointingHandCursor)
 
@@ -142,8 +151,9 @@ class MainWindow(QMainWindow):
         self.mode_docs_btn.clicked.connect(lambda: self._switch_app_mode(0))
         self.mode_bigdata_btn.clicked.connect(lambda: self._switch_app_mode(1))
 
-        header.addWidget(self.mode_docs_btn)
-        header.addWidget(self.mode_bigdata_btn)
+        mp_lay.addWidget(self.mode_docs_btn)
+        mp_lay.addWidget(self.mode_bigdata_btn)
+        header.addWidget(mode_pill)
         header.addStretch(1)
 
         self.folders_button = QPushButton(tr("folders_btn"), central)
@@ -175,7 +185,7 @@ class MainWindow(QMainWindow):
         self.theme_button.setProperty("icon", True)
         self.theme_button.setIconSize(QSize(15, 15))
         self.theme_button.setToolTip(tr("theme_toggle_tooltip"))
-        self.theme_button.clicked.connect(self.toggle_theme)
+        self.theme_button.clicked.connect(self._show_theme_menu)
 
         for b in (
             self.folders_button, self.update_button, self.rebuild_button,
@@ -289,8 +299,13 @@ class MainWindow(QMainWindow):
         docs_lay.addLayout(workspace, 1)
 
         # Big Data / Massive DB workspace container
-        self.bigdata_view = BigDataView(initial_paths=self.settings.bigdata_paths, parent=central)
+        self.bigdata_view = BigDataView(
+            initial_paths=self.settings.bigdata_paths,
+            default_limit=self.settings.bigdata_max_results,
+            parent=central,
+        )
         self.bigdata_view.paths_changed.connect(self._on_bigdata_paths_changed)
+        self.bigdata_view.limit_changed.connect(self._on_bigdata_limit_changed)
 
         self.main_stack = QStackedWidget(central)
         self.main_stack.addWidget(docs_page)
@@ -369,6 +384,13 @@ class MainWindow(QMainWindow):
 
     def _on_bigdata_paths_changed(self, paths_list: list[str]) -> None:
         self.settings.bigdata_paths = list(paths_list)
+        try:
+            self.settings.save()
+        except OSError:
+            pass
+
+    def _on_bigdata_limit_changed(self, limit: int) -> None:
+        self.settings.bigdata_max_results = int(limit)
         try:
             self.settings.save()
         except OSError:
@@ -967,7 +989,15 @@ class MainWindow(QMainWindow):
 
     def _apply_theme_name(self, name: str) -> None:
         self.settings.theme = name
-        theme.switch(QApplication.instance(), name)
+        app = QApplication.instance()
+        theme.apply(
+            app,
+            name,
+            self.settings.font_family or "Vazirmatn",
+            int(self.settings.font_size),
+            accent_color=self.settings.accent_color,
+            density=self.settings.row_density,
+        )
         if self.settings.rtl or self.settings.language == "fa":
             self.set_rtl_direction(True)
         self._refresh_header_icons()
@@ -976,6 +1006,40 @@ class MainWindow(QMainWindow):
         self.results.viewport().update()
         self.preview.refresh_theme()
         self.bigdata_view.refresh_theme()
+
+    def _show_theme_menu(self) -> None:
+        menu = QMenu(self)
+        for key in VALID_THEMES:
+            pal = theme.PALETTES[key]
+            pix = QPixmap(14, 14)
+            pix.fill(Qt.GlobalColor.transparent)
+            p = QPainter(pix)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            p.setBrush(QColor(pal.bg))
+            p.setPen(QColor(pal.accent))
+            p.drawRoundedRect(1, 1, 12, 12, 4, 4)
+            p.setBrush(QColor(pal.accent))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.drawEllipse(4, 4, 6, 6)
+            p.end()
+            act = QAction(QIcon(pix), tr(f"theme_{key}"), menu)
+            act.setCheckable(True)
+            act.setChecked(self.settings.theme == key and not self.settings.accent_color)
+            act.triggered.connect(lambda _=False, k=key: (setattr(self.settings, "accent_color", ""), self._apply_theme_name(k), self.settings.save()))
+            menu.addAction(act)
+        menu.addSeparator()
+        pick_act = QAction(tr("accent_color") + "…", menu)
+        pick_act.triggered.connect(self._pick_quick_accent)
+        menu.addAction(pick_act)
+        menu.exec(self.theme_button.mapToGlobal(self.theme_button.rect().bottomLeft()))
+
+    def _pick_quick_accent(self) -> None:
+        cur_pal = theme.current()
+        chosen = QColorDialog.getColor(QColor(self.settings.accent_color or cur_pal.accent), self, tr("accent_color"))
+        if chosen.isValid():
+            self.settings.accent_color = chosen.name()
+            self._apply_theme_name(self.settings.theme)
+            self.settings.save()
 
     def toggle_theme(self) -> None:
         idx = VALID_THEMES.index(self.settings.theme) if self.settings.theme in VALID_THEMES else 0

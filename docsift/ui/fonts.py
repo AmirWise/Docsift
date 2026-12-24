@@ -37,7 +37,30 @@ def load_project_fonts(directory: Path) -> list[str]:
     return families
 
 
+DEFAULT_FONT_FAMILY = "Vazirmatn"
+_WEIGHT_SUFFIXES = (" Thin", " ExtraLight", " Light", " Medium", " SemiBold", " Bold", " ExtraBold", " Black")
+
+
+def clean_font_families(loaded: list[str]) -> list[str]:
+    """Return deduplicated base font family names without weight variants."""
+    seen: list[str] = []
+    for name in loaded:
+        base = name
+        for suffix in _WEIGHT_SUFFIXES:
+            if name.endswith(suffix):
+                base = name[: -len(suffix)]
+                break
+        if base and base not in seen:
+            seen.append(base)
+    return seen
+
+
 def pick_family(preferred: str, loaded: list[str]) -> str:
     if preferred:
         return preferred
-    return loaded[0] if loaded else ""
+    if DEFAULT_FONT_FAMILY in loaded:
+        return DEFAULT_FONT_FAMILY
+    clean = clean_font_families(loaded)
+    if DEFAULT_FONT_FAMILY in clean:
+        return DEFAULT_FONT_FAMILY
+    return clean[0] if clean else (loaded[0] if loaded else "")

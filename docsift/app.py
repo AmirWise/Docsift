@@ -37,7 +37,14 @@ def main(argv: list[str] | None = None) -> int:
     settings = Settings.load()
     loaded = load_project_fonts(paths.fonts_dir())
     family = pick_family(settings.font_family, loaded)
-    theme.apply(app, settings.theme, family, settings.font_size)
+    theme.apply(
+        app,
+        settings.theme,
+        family,
+        settings.font_size,
+        accent_color=settings.accent_color,
+        density=settings.row_density,
+    )
 
     # Import late so a missing FTS5 build reports a friendly error instead of a traceback.
     try:

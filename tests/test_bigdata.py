@@ -76,6 +76,79 @@ def test_bigdata_jsonl_and_win1256(tmp_path: Path, monkeypatch):
     assert len(wres.hits) == 1
 
 
+def test_bigdata_bloom_and_multifile_fairness(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("DOCSIFT_HOME", str(tmp_path / "home"))
+    from docsift.bigdata import poll_big_search
+
+    paths_list = []
+    for f_idx in range(3):
+        fp = tmp_path / f"shard_{f_idx}.csv"
+        lines = ["ID,FULL_NAME,CITY,MOBILE"]
+        # >1.2 MB each so Block-Bloom produces multiple 512 KB blocks
+        for r in range(18000):
+            if r == 14000 + f_idx:
+                lines.append(f"{r},نرگس رادمهر,کرمانشاه,0999888{f_idx:04d}")
+            elif r % 10 == 0:
+                lines.append(f"{r},کاربر مشترک تست {r},تهران,0912000{f_idx:04d}")
+            else:
+                lines.append(f"{r},رکورد عادی شماره {r} با متن طولانی برای تست بلوک,اصفهان,09131112233")
+        fp.write_text("\r\n".join(lines) + "\r\n", encoding="utf-8")
+        paths_list.append(str(fp))
+
+    # Build sparse + Block-Bloom (.dblm) index on all 3 shards
+    for p in paths_list:
+        meta = open_big_file(p, build_full=True, build_bloom=True)
+        assert meta.fully_indexed is True
+        assert meta.has_bloom is True
+
+    # Bloom search skips non-matching blocks and finds hits across all 3 shards with max_results=0 (Unlimited)
+    resp = search_big_files(paths_list, "رادمهر 0999888", max_results=0)
+    assert len(resp.hits) == 3
+    assert resp.bloom_used is True
+    assert resp.blocks_skipped > 0
+    assert resp.per_file_hits == [1, 1, 1]
+
+    snap = poll_big_search(paths_list, 0)
+    assert snap["active"] is False
+    assert snap["total_hits"] == 3
+
+    # Round-robin fairness: common term with max_results=30 across 3 files represents all 3 files
+    fair = search_big_files(paths_list, "کاربر مشترک", max_results=30)
+    assert len(fair.hits) == 30
+    assert all(c > 0 for c in fair.per_file_hits)
+
+
+def test_themes_fonts_and_unlimited_settings(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setenv("DOCSIFT_HOME", str(tmp_path / "home"))
+    from PySide6.QtWidgets import QApplication
+    from docsift import paths
+    from docsift.settings import Settings, VALID_THEMES
+    from docsift.ui import fonts as ui_fonts, theme
+    from docsift.ui.widgets.folders_dialog import SettingsDialog
+
+    app = QApplication.instance() or QApplication([])
+    loaded = ui_fonts.load_project_fonts(paths.fonts_dir())
+    clean = ui_fonts.clean_font_families(loaded)
+    assert "Vazirmatn" in clean
+    assert ui_fonts.pick_family("", loaded) == "Vazirmatn"
+
+    s = Settings()
+    assert s.font_family == "Vazirmatn"
+    assert s.max_file_size_mb == 0
+    assert s.max_file_bytes == 0
+    assert len(VALID_THEMES) == 8
+
+    for name in VALID_THEMES:
+        theme.apply(app, name, "Vazirmatn", 10, accent_color="#22d3ee", density="compact")
+        assert theme.current().accent == "#22d3ee"
+
+    dlg = SettingsDialog(s)
+    assert dlg.theme_combo.count() == 8
+    assert dlg.max_size.value() == 0
+    dlg.close()
+
+
 def test_bigdata_ui_smoke(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     monkeypatch.setenv("DOCSIFT_HOME", str(tmp_path / "home"))
@@ -89,7 +162,7 @@ def test_bigdata_ui_smoke(tmp_path: Path, monkeypatch):
 
     app = QApplication.instance() or QApplication([])
     settings = Settings(update_on_launch=False, auto_watch=False)
-    theme.apply(app, settings.theme)
+    theme.apply(app, settings.theme, settings.font_family, settings.font_size)
     win = MainWindow(settings)
     win._switch_app_mode(1)
     win.bigdata_view.add_paths([str(sample)])
