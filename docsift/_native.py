@@ -119,6 +119,8 @@ class _NativeCore:
 
         for fn in (
             self._lib.docsift_big_open,
+            self._lib.docsift_big_open_batch,
+            self._lib.docsift_big_build_all,
             self._lib.docsift_big_search,
             self._lib.docsift_big_save_edits,
             self._lib.docsift_batch_regex_search,
@@ -537,6 +539,70 @@ class _NativeCore:
             "has_bloom": bool(has_bloom),
             "headers": headers,
         }
+
+    def _unpack_big_meta(self, path: str, mv: memoryview, off: int) -> tuple[dict, int]:
+        file_size, total_rows, delim, is_jsonl, fully_indexed, has_bloom, n_headers = struct.unpack_from(
+            "<QQBBBBI", mv, off
+        )
+        off += 24
+        headers = []
+        for _ in range(n_headers):
+            h, off = self._unpack_str(mv, off)
+            headers.append(h)
+        return {
+            "path": path,
+            "file_size": file_size,
+            "total_rows": total_rows,
+            "delimiter": chr(delim) if delim else "",
+            "is_jsonl": bool(is_jsonl),
+            "fully_indexed": bool(fully_indexed),
+            "has_bloom": bool(has_bloom),
+            "headers": headers,
+        }, off
+
+    def big_open_batch(
+        self, paths: list[str], cache_dir: str
+    ) -> list[tuple[str, dict | None, str | None]]:
+        buf = self._pack_strs(paths)
+        self._pack_str(buf, cache_dir)
+        raw = bytes(buf)
+        out = self._take_bytes(self._lib.docsift_big_open_batch(raw, len(raw)))
+        mv = memoryview(out)
+        (n_res,) = struct.unpack_from("<I", mv, 0)
+        off = 4
+        res: list[tuple[str, dict | None, str | None]] = []
+        for idx in range(n_res):
+            p = paths[idx] if idx < len(paths) else ""
+            ok = mv[off] == 1
+            off += 1
+            if ok:
+                meta, off = self._unpack_big_meta(p, mv, off)
+                res.append((p, meta, None))
+            else:
+                err, off = self._unpack_str(mv, off)
+                res.append((p, None, err))
+        return res
+
+    def big_build_all(
+        self, paths: list[str], cache_dir: str, build_bloom: bool = True
+    ) -> list[dict]:
+        buf = self._pack_strs(paths)
+        self._pack_str(buf, cache_dir)
+        buf.append(1 if build_bloom else 0)
+        raw = bytes(buf)
+        out = self._take_bytes(self._lib.docsift_big_build_all(raw, len(raw)))
+        mv = memoryview(out)
+        if mv[0] != 1:
+            err, _ = self._unpack_str(mv, 1)
+            raise RuntimeError(err)
+        (n_res,) = struct.unpack_from("<I", mv, 1)
+        off = 5
+        metas: list[dict] = []
+        for idx in range(n_res):
+            p = paths[idx] if idx < len(paths) else ""
+            meta, off = self._unpack_big_meta(p, mv, off)
+            metas.append(meta)
+        return metas
 
     def big_search_poll(self, since_idx: int = 0) -> dict:
         out = self._take_bytes(self._lib.docsift_big_search_poll(max(0, int(since_idx))))

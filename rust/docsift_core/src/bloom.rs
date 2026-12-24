@@ -184,38 +184,71 @@ const WIN1256_80_FF: [char; 128] = [
     '\u{0651}', '\u{00F9}', '\u{0652}', '\u{00FB}', '\u{00FC}', '\u{200E}', '\u{200F}', '\u{06D2}',
 ];
 
-/// Compute the 65,536-bit 5-gram Bloom filter for one 512 KB block slice in a single fast pass.
-pub fn hash_block_bytes(data: &[u8], delim: u8, is_win1256: bool) -> BlockBitset {
-    let mut bs = empty_bitset();
+const fn build_u06xx_lut() -> [u16; 256] {
+    let mut lut = [0u16; 256];
+    let mut i = 0u32;
+    while i < 256 {
+        let cp = 0x0600 + i;
+        let mapped = match cp {
+            0x064A | 0x0649 | 0x0626 | 0x06D0 | 0x06CE | 0x06CD => 0x06CC, // ی
+            0x0643 | 0x06AB | 0x06AA => 0x06A9, // ک
+            0x0629 | 0x06C0 | 0x06C1 | 0x06BE | 0x06D5 => 0x0647, // ه
+            0x0622 | 0x0623 | 0x0625 | 0x0671 | 0x0672 | 0x0673 => 0x0627, // ا
+            0x0624 => 0x0648, // و
+            0x0640 | 0x0670 => 0,
+            0x064B..=0x065F | 0x0610..=0x061A | 0x06D6..=0x06ED => 0,
+            0x06F0..=0x06F9 => ('0' as u32) + (cp - 0x06F0),
+            0x0660..=0x0669 => ('0' as u32) + (cp - 0x0660),
+            _ => cp,
+        };
+        lut[i as usize] = mapped as u16;
+        i += 1;
+    }
+    lut
+}
+
+static PERSIAN_U06XX_LUT: [u16; 256] = build_u06xx_lut();
+
+/// Zero-allocation hash of one 128 KB block slice directly into caller's `[u64; BLOOM_WORDS]` buffer.
+pub fn hash_block_into(data: &[u8], delim: u8, is_win1256: bool, bs: &mut [u64; BLOOM_WORDS]) {
     let mut w0: u32 = 0;
     let mut w1: u32 = 0;
     let mut w2: u32 = 0;
     let mut w3: u32 = 0;
     let mut tlen: u8 = 0;
 
-    let mut feed_code = |code: u32| {
+    #[inline(always)]
+    fn push_code(
+        code: u32,
+        w0: &mut u32,
+        w1: &mut u32,
+        w2: &mut u32,
+        w3: &mut u32,
+        tlen: &mut u8,
+        bs: &mut [u64; BLOOM_WORDS],
+    ) {
         if code == 0 {
             return;
         }
         if code == 0x20 {
-            tlen = 0;
+            *tlen = 0;
             return;
         }
-        match tlen {
-            0 => { w0 = code; tlen = 1; }
-            1 => { w1 = code; tlen = 2; }
-            2 => { w2 = code; tlen = 3; }
-            3 => { w3 = code; tlen = 4; }
+        match *tlen {
+            0 => { *w0 = code; *tlen = 1; }
+            1 => { *w1 = code; *tlen = 2; }
+            2 => { *w2 = code; *tlen = 3; }
+            3 => { *w3 = code; *tlen = 4; }
             _ => {
-                let h1 = hash_5gram(w0, w1, w2, w3, code);
-                set_bit(&mut bs, h1);
-                w0 = w1;
-                w1 = w2;
-                w2 = w3;
-                w3 = code;
+                let h1 = hash_5gram(*w0, *w1, *w2, *w3, code);
+                set_bit(bs, h1);
+                *w0 = *w1;
+                *w1 = *w2;
+                *w2 = *w3;
+                *w3 = code;
             }
         }
-    };
+    }
 
     if is_win1256 {
         for &b in data {
@@ -224,32 +257,37 @@ pub fn hash_block_bytes(data: &[u8], delim: u8, is_win1256: bool) -> BlockBitset
             } else {
                 WIN1256_80_FF[(b - 0x80) as usize]
             };
-            feed_code(canonical_char_code(ch, delim));
+            push_code(canonical_char_code(ch, delim), &mut w0, &mut w1, &mut w2, &mut w3, &mut tlen, bs);
         }
-        return bs;
+        return;
     }
 
-    // Fast UTF-8 byte loop avoiding allocations
     let mut i = 0usize;
     let n = data.len();
     while i < n {
         let b0 = data[i];
         if b0 < 0x80 {
             if delim != 0 && (b0 == delim || b0 == b'"') {
-                feed_code(0x20);
+                tlen = 0;
             } else if b0 <= b' ' {
                 if b0 == b' ' || b0 == b'\t' || b0 == b'\n' || b0 == b'\r' {
-                    feed_code(0x20);
+                    tlen = 0;
                 }
             } else {
                 let lc = if b0.is_ascii_uppercase() { b0 + 32 } else { b0 };
-                feed_code(lc as u32);
+                push_code(lc as u32, &mut w0, &mut w1, &mut w2, &mut w3, &mut tlen, bs);
             }
             i += 1;
+        } else if (0xD8..=0xDB).contains(&b0) && i + 1 < n && (data[i + 1] & 0xC0) == 0x80 {
+            // Single-cycle L1 LUT lookup for all Persian/Arabic U+0600..U+06FF!
+            let idx = (((b0 & 0x03) as usize) << 6) | ((data[i + 1] & 0x3F) as usize);
+            let mapped = PERSIAN_U06XX_LUT[idx] as u32;
+            push_code(mapped, &mut w0, &mut w1, &mut w2, &mut w3, &mut tlen, bs);
+            i += 2;
         } else if b0 < 0xE0 && i + 1 < n && (data[i + 1] & 0xC0) == 0x80 {
             let cp = (((b0 & 0x1F) as u32) << 6) | ((data[i + 1] & 0x3F) as u32);
             if let Some(ch) = char::from_u32(cp) {
-                feed_code(canonical_char_code(ch, delim));
+                push_code(canonical_char_code(ch, delim), &mut w0, &mut w1, &mut w2, &mut w3, &mut tlen, bs);
             }
             i += 2;
         } else if b0 < 0xF0 && i + 2 < n && (data[i + 1] & 0xC0) == 0x80 && (data[i + 2] & 0xC0) == 0x80 {
@@ -257,7 +295,7 @@ pub fn hash_block_bytes(data: &[u8], delim: u8, is_win1256: bool) -> BlockBitset
                 | (((data[i + 1] & 0x3F) as u32) << 6)
                 | ((data[i + 2] & 0x3F) as u32);
             if let Some(ch) = char::from_u32(cp) {
-                feed_code(canonical_char_code(ch, delim));
+                push_code(canonical_char_code(ch, delim), &mut w0, &mut w1, &mut w2, &mut w3, &mut tlen, bs);
             }
             i += 3;
         } else if i + 3 < n && (data[i + 1] & 0xC0) == 0x80 && (data[i + 2] & 0xC0) == 0x80 && (data[i + 3] & 0xC0) == 0x80 {
@@ -266,34 +304,45 @@ pub fn hash_block_bytes(data: &[u8], delim: u8, is_win1256: bool) -> BlockBitset
                 | (((data[i + 2] & 0x3F) as u32) << 6)
                 | ((data[i + 3] & 0x3F) as u32);
             if let Some(ch) = char::from_u32(cp) {
-                feed_code(canonical_char_code(ch, delim));
+                push_code(canonical_char_code(ch, delim), &mut w0, &mut w1, &mut w2, &mut w3, &mut tlen, bs);
             }
             i += 4;
         } else {
-            // Invalid UTF-8 byte -> fallback win1256 char
             let ch = WIN1256_80_FF[(b0 - 0x80) as usize];
-            feed_code(canonical_char_code(ch, delim));
+            push_code(canonical_char_code(ch, delim), &mut w0, &mut w1, &mut w2, &mut w3, &mut tlen, bs);
             i += 1;
         }
     }
+}
 
+/// Compute the 65,536-bit 5-gram Bloom filter for one 128 KB block slice.
+pub fn hash_block_bytes(data: &[u8], delim: u8, is_win1256: bool) -> BlockBitset {
+    let mut bs = empty_bitset();
+    hash_block_into(data, delim, is_win1256, &mut bs);
     bs
 }
 
-/// Transpose up to `BLOOM_SEG_BLOCKS` block bitsets into bit-sliced layout and append to file.
-pub fn write_transposed_segment(f: &mut File, blocks: &[BlockBitset]) -> Result<(), String> {
-    if blocks.is_empty() {
+/// Transpose up to `BLOOM_SEG_BLOCKS` flat bitsets (`n_blocks * BLOOM_WORDS` u64s) and write cleanly.
+pub fn write_transposed_flat_segment(
+    f: &mut File,
+    flat_words: &[u64],
+    n_blocks: usize,
+    seg_buf: &mut Vec<u8>,
+) -> Result<(), String> {
+    if n_blocks == 0 {
         return Ok(());
     }
-    let n_b = blocks.len();
-    let row_stride = (n_b + 7) / 8;
-    let mut seg_buf = vec![0u8; BLOOM_BITS * row_stride];
+    let row_stride = (n_blocks + 7) / 8;
+    let needed = BLOOM_BITS * row_stride;
+    seg_buf.resize(needed, 0);
+    seg_buf[..needed].fill(0);
 
-    for (blk_local, bs) in blocks.iter().enumerate() {
+    for blk_local in 0..n_blocks {
+        let base_w = blk_local * BLOOM_WORDS;
         let byte_pos = blk_local >> 3;
         let bit_mask = 1u8 << (blk_local & 7);
-        for (word_idx, &word) in bs.iter().enumerate() {
-            let mut w = word;
+        for word_idx in 0..BLOOM_WORDS {
+            let mut w = flat_words[base_w + word_idx];
             while w != 0 {
                 let tz = w.trailing_zeros() as usize;
                 w &= w - 1;
@@ -303,8 +352,21 @@ pub fn write_transposed_segment(f: &mut File, blocks: &[BlockBitset]) -> Result<
         }
     }
 
-    f.write_all(&seg_buf)
+    f.write_all(&seg_buf[..needed])
         .map_err(|e| format!("bloom segment write failed: {e}"))
+}
+
+/// Transpose up to `BLOOM_SEG_BLOCKS` block bitsets into bit-sliced layout and append to file.
+pub fn write_transposed_segment(f: &mut File, blocks: &[BlockBitset]) -> Result<(), String> {
+    if blocks.is_empty() {
+        return Ok(());
+    }
+    let mut flat = vec![0u64; blocks.len() * BLOOM_WORDS];
+    for (i, b) in blocks.iter().enumerate() {
+        flat[i * BLOOM_WORDS..(i + 1) * BLOOM_WORDS].copy_from_slice(&b[..]);
+    }
+    let mut scratch = Vec::new();
+    write_transposed_flat_segment(f, &flat, blocks.len(), &mut scratch)
 }
 
 /// Extract sorted, deduped Bloom bit-slot probes from a normalized query term string.

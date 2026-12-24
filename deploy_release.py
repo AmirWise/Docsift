@@ -20,9 +20,9 @@ if not token:
     sys.exit(1)
 
 repo = "AmirWise/Docsift"
-tag = "v0.7.5"
+tag = "v0.8.0"
 
-body = """# Docsift v0.7.5 — Hyper-Fast Rust Engine (128 KB Bloom v3 & SWAR), Live DB Editor & Unified UI
+body = """# Docsift v0.8.0 — 3x Faster Lock-Free Parallel Indexing, SWAR Jump & Zero-IO Search Core
 
 [English](#english) | [فارسی](#fa)
 
@@ -31,46 +31,45 @@ body = """# Docsift v0.7.5 — Hyper-Fast Rust Engine (128 KB Bloom v3 & SWAR), 
 <a name="english"></a>
 ## 🚀 English
 
-**Docsift v0.7.5** doubles down on **Rust core performance** (`docsift_core` v0.7.5), introduces **direct inline database editing with Undo/Redo**, simplifies typography to **3 curated Persian+English fonts**, and redesigns the UI around a unified edge-to-edge workspace with clear high-contrast palettes and a dedicated **Light ↔ Dark** toggle on the main header.
+**Docsift v0.8.0** revolutionizes big-database loading and search speed inside the native **Rust core** (`docsift_core` v0.8.0): adding lock-free multi-core parallel segment hashing, compile-time Persian UTF-8 lookup tables, parallel batch database loading, persistent worker file handles, Whole-Chunk SWAR Jump-to-Match, and zero-IO SWAR row numbering.
 
-### ⚡ What's New in v0.7.5
+### ⚡ Verified Benchmarks on 15.62 GiB / 168.3M Rows (9 Real CSVs)
 
-- **Dramatically Faster Search in Rust**:
-  - **128 KB Single-Probe Block-Bloom v3 (`bloom.rs`)**: Eliminates block saturation on massive numeric/Persian DBs (up to **99.95% blocks skipped** -> searches a 2.20 GB / 10.36M row CSV in **1.5 ms – 48.6 ms**!), auto-queued in background when opening files.
-  - **8-Byte SWAR Scanning + `docsearch.rs`**: Vectorized `u64` byte prefiltering in `bigdata.rs`, plus multi-core batch document regex search and snippet scoring in Rust.
-- **Direct Interactive Database Editing (`Edit DB`, `Ctrl+Z` / `Ctrl+Y` / `Ctrl+S`)**:
-  - Toggle **Edit DB** to edit cells directly inside Browse tables, Search results, or Record Inspector with full **Undo / Redo**, saving atomically via Rust (`apply_big_edits`: `<1 ms` in-place patch or 8 MB streaming atomic rewrite) with **✓ Save** or cancelling with **✕ Discard**.
-- **Cleaner UI, Contrast Palettes & Curated Fonts**:
-  - Unified toolbar strip, high-contrast palettes, **Light ↔ Dark** main-screen switcher (full 8 themes & accent picker inside Settings), and **3 curated bilingual fonts** (**Vazirmatn** default, **Sahel**, **Shabnam**).
+- **Parallel Batch Folder Open (`docsift_big_open_batch`)**: **1.59 ms** across all 9 CSVs (15.62 GiB / 168.3M rows), non-blocking in background Qt workers
+- **3.0x Faster Bloom + Sparse Indexing (`build_index_parallel_fast` + `PERSIAN_U06XX_LUT`)**: **2.54s (824.2 MB/s)** on a 2.05 GiB / 10.36M-row CSV (down from 7.66s / 287 MB/s in v0.7.5!)
+- **Millisecond Multi-GB Search Across ALL 15.62 GiB**:
+  - Exact mobile query: **50.7 ms** (99.77% blocks skipped)
+  - National ID query: **767.1 ms** (94.79% blocks skipped)
+  - Common city (`تهران`, 5,000 rows): **1.19s** via Zero-IO Mycroft SWAR row accumulation + persistent worker file handles + Whole-Chunk SWAR Jump
+  - Tuned SQLite FTS5 `cache_size` (128 MB) and `mmap_size` (512 MB) for document search
 
 ### 📦 Downloads for Windows (64-bit)
 
 | File | Type | Description |
 |---|---|---|
-| **`Docsift-0.7.5-Setup.exe`** | **Installer (Recommended)** | Standard Windows wizard installer with Desktop shortcut and uninstaller |
-| **`Docsift-0.7.5-portable.zip`** | **Portable** | Standalone zero-install archive. Extract and run `Docsift.exe` |
+| **`Docsift-0.8.0-Setup.exe`** | **Installer (Recommended)** | Standard Windows wizard installer with Desktop shortcut and uninstaller |
+| **`Docsift-0.8.0-portable.zip`** | **Portable** | Standalone zero-install archive. Extract and run `Docsift.exe` |
 
 ---
 
 <a name="fa"></a>
 ## 🇮🇷 فارسی
 
-نسخه **Docsift v0.7.5** با تمرکز ویژه روی حداکثر استفاده از **Rust**، جهش واقعی سرعت جستجو در دیتابیس‌های چندگیگابایتی، افزودن قابلیت **ویرایش مستقیم دیتابیس با Undo/Redo**، پالت رنگی خوانا و رابط کاربری یکپارچه و ساده منتشر شد.
+نسخه **Docsift v0.8.0** یک جهش بزرگ در سرعت بارگذاری و جستجوی دیتابیس‌های چندگیگابایتی با ارتقای عمیق **هسته تمام‌بومی Rust** (`docsift_core` v0.8.0) است: ایندکس‌گذاری چندرشته‌ای بدون قفل (Lock-Free)، جدول سریع حروف فارسی در زمان کامپایل، بازکردن موازی کل پوشه دیتابیس، پرش مستقیم SWAR در بافر ۸ مگابایتی و محاسبه شماره ردیف بدون I/O اضافی.
 
-### ✨ ویژگی‌های جدید نسخه 0.7.5
+### ✨ دستاوردهای تاییدشده روی ۱۵.۶۲ گیگابایت داده (۹ فایل CSV، ۱۶۸.۳ میلیون ردیف)
 
-- **سرعت بسیار بالاتر با هسته توسعه‌یافته Rust**:
-  - **فیلتر Block-Bloom v3 (بلوک‌های ۱۲۸ کیلوبایتی)**: حل کامل مشکل اشباع بلوک‌ها و پرش تا **۹۹.۹۵٪** بلوک‌ها (جستجو در فایل ۲.۲ گیگابایتی ۱۰ میلیون ردیفی در **۱.۵ تا ۴۸ میلی‌ثانیه**!) + ساخت خودکار ایندکس در پس‌زمینه.
-  - **اسکن SWAR و ماژول `docsearch.rs`**: پردازش ۸ بایتی در هر سیکل برای اسکن خام و اجرای موازی جستجوی Regex و امتیازدهی اسناد در Rust.
-- **ویرایش مستقیم دیتابیس با Undo / Redo**:
-  - با زدن دکمه **ویرایش** وارد حالت ویرایش شوید، خانه‌های جدول یا پنل جزئیات را تغییر دهید، از **برگشت (`Ctrl+Z`)** و **جلو (`Ctrl+Y`)** استفاده کنید و با زدن تیک (**ذخیره**) تغییرات را مستقیماً توسط Rust در فایل ذخیره (یا با ضربدر لغو) کنید.
-- **رابط کاربری یکپارچه، فونت‌های محدود دوزبانه و سوییچ سریع Light/Dark**:
-  - حذف کارت‌های شلوغ و جزیره‌ای، پالت‌های پرکنتراست و خوانا، دکمه **تغییر سریع حالت روشن و تاریک** در صفحه اصلی (و ۸ تم کامل در تنظیمات) و فقط فونت‌های دوزبانه استاندارد (**وزیرمتن پیش‌فرض، ساحل، شبنم**).
+- **بازکردن لحظه‌ای کل دیتابیس‌ها (`docsift_big_open_batch`)**: تمام ۹ فایل (۱۵.۶۲ گیگابایت) در **۱.۵۹ میلی‌ثانیه** در پس‌زمینه باز می‌شوند
+- **ساخت ایندکس ۳ برابر سریع‌تر (`build_index_parallel_fast` + `PERSIAN_U06XX_LUT`)**: فایل ۲.۰۵ گیگابایتی (۱۰.۳۶ میلیون ردیف) در **۲.۵۴ ثانیه با سرعت ۸۲۴ MB/s** (در مقایسه با ۷.۶۶ ثانیه در نسخه قبل!)
+- **جستجوی هم‌زمان روی کل ۱۵.۶۲ گیگابایت (۱۶۸ میلیون ردیف)**:
+  - جستجوی شماره موبایل: **۵۰.۷ میلی‌ثانیه** (رد کردن ۹۹.۷۷٪ بلوک‌ها)
+  - جستجوی کدملی: **۷۶۷.۱ میلی‌ثانیه** (رد کردن ۹۴.۷۹٪ بلوک‌ها)
+  - جستجوی پرتکرار («تهران» با ۵۰۰۰ نتیجه): **۱.۱۹ ثانیه** با نگهداری Handle فایل، پرش SWAR و شمارش سطر ۳۲ بایتی بدون خواندن مجدد دیسک
 
 ### 📦 فایل‌های دانلودی ویندوز (۶۴ بیتی)
 
-- **`Docsift-0.7.5-Setup.exe` (پیشنهادی):** فایل نصب‌کننده استاندارد ویندوز.
-- **`Docsift-0.7.5-portable.zip`:** نسخه پرتابل و بدون نیاز به نصب.
+- **`Docsift-0.8.0-Setup.exe` (پیشنهادی):** فایل نصب‌کننده استاندارد ویندوز.
+- **`Docsift-0.8.0-portable.zip`:** نسخه پرتابل و بدون نیاز به نصب.
 """
 
 
@@ -79,7 +78,7 @@ def create_or_update_release():
     payload = {
         "tag_name": tag,
         "target_commitish": "main",
-        "name": "Docsift v0.7.5 — 128 KB Bloom v3 Rust Search, Live DB Editor & Unified UI",
+        "name": "Docsift v0.8.0 — 3x Faster Lock-Free Rust Indexer, SWAR Jump & Zero-IO BigData Search",
         "body": body,
         "draft": False,
         "prerelease": False,
@@ -194,13 +193,13 @@ if __name__ == "__main__":
     rel_id, _upload_base, assets = create_or_update_release()
     upload_asset(
         rel_id,
-        "dist_installer/Docsift-0.7.5-Setup.exe",
+        "dist_installer/Docsift-0.8.0-Setup.exe",
         "application/vnd.microsoft.portable-executable",
         assets,
     )
     upload_asset(
         rel_id,
-        "dist_installer/Docsift-0.7.5-portable.zip",
+        "dist_installer/Docsift-0.8.0-portable.zip",
         "application/zip",
         assets,
     )

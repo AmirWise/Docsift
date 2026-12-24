@@ -23,8 +23,9 @@ from PySide6.QtWidgets import (
 
 from ...bigdata import (
     BIGDATA_EXTENSIONS, BigFileMeta, BigSearchHit, BigSearchResponse,
-    big_index_progress, cancel_big_index, cancel_big_search, open_big_file,
-    poll_big_search, read_big_rows, save_big_edits, search_big_files,
+    big_index_progress, build_all_indexes, cancel_big_index, cancel_big_search,
+    open_big_file, open_big_files_batch, poll_big_search, read_big_rows,
+    save_big_edits, search_big_files,
 )
 from ...i18n import tr
 from ...utils import human_size
@@ -444,6 +445,23 @@ class _CellHighlightDelegate(QStyledItemDelegate):
         painter.restore()
 
 
+class _BigBatchOpenWorker(QThread):
+    completed = Signal(object, object)  # (list[BigFileMeta], list[tuple[str, str]])
+    failed = Signal(str)
+
+    def __init__(self, paths: list[str], parent=None) -> None:
+        super().__init__(parent)
+        self.paths = paths
+
+    def run(self) -> None:
+        try:
+            metas, errors = open_big_files_batch(self.paths)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+            return
+        self.completed.emit(metas, errors)
+
+
 class _BigIndexWorker(QThread):
     completed = Signal(object)  # BigFileMeta
     failed = Signal(str)
@@ -460,6 +478,24 @@ class _BigIndexWorker(QThread):
             self.failed.emit(str(exc))
             return
         self.completed.emit(meta)
+
+
+class _BigBuildAllWorker(QThread):
+    completed = Signal(object)  # list[BigFileMeta]
+    failed = Signal(str)
+
+    def __init__(self, paths: list[str], build_bloom: bool = True, parent=None) -> None:
+        super().__init__(parent)
+        self.paths = paths
+        self.build_bloom = build_bloom
+
+    def run(self) -> None:
+        try:
+            metas = build_all_indexes(self.paths, build_bloom=self.build_bloom)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+            return
+        self.completed.emit(metas)
 
 
 class _BigSearchWorker(QThread):
@@ -531,7 +567,8 @@ class BigDataView(QWidget):
         self._active_path: str | None = None
         self._last_search: BigSearchResponse | None = None
         self._mode = "browse"  # "browse" | "search"
-        self._index_worker: _BigIndexWorker | None = None
+        self._open_worker: _BigBatchOpenWorker | None = None
+        self._index_worker: _BigIndexWorker | _BigBuildAllWorker | None = None
         self._search_worker: _BigSearchWorker | None = None
         self._bloom_queue: list[str] = []
         self._search_targets: list[str] = []
@@ -539,6 +576,7 @@ class BigDataView(QWidget):
         self._stream_hits_seen = 0
         self._search_t0 = 0.0
         self._file_hit_badges: dict[str, int] = {}
+        self._last_polled_badges: dict[str, int] = {}
         self._edit_buf = DbEditBuffer()
         self._insp_record_key: tuple[str, int, list[str], list[str]] | None = None
         self._syncing_insp = False
@@ -950,28 +988,49 @@ class BigDataView(QWidget):
 
     def add_paths(self, paths_in: list[str]) -> None:
         candidates: list[str] = []
+        seen = set(self._files.keys())
         for raw in paths_in:
             p = Path(raw)
             if p.is_dir():
                 for child in sorted(p.iterdir()):
                     if child.is_file() and child.suffix.lower() in BIGDATA_EXTENSIONS:
-                        candidates.append(str(child))
+                        cs = str(child)
+                        if cs not in seen:
+                            seen.add(cs)
+                            candidates.append(cs)
             elif p.is_file():
-                candidates.append(str(p))
+                cs = str(p)
+                if cs not in seen:
+                    seen.add(cs)
+                    candidates.append(cs)
 
+        if not candidates:
+            return
+        if self._open_worker is not None and self._open_worker.isRunning():
+            self._open_worker.wait(2000)
+
+        self.idx_bar.setRange(0, 0)
+        self.idx_bar.setVisible(True)
+        self._open_worker = _BigBatchOpenWorker(candidates, parent=self)
+        self._open_worker.completed.connect(self._on_batch_open_done)
+        self._open_worker.failed.connect(self._on_batch_open_failed)
+        self._open_worker.start()
+
+    def _on_batch_open_done(self, metas: list[BigFileMeta], errors: list[tuple[str, str]]) -> None:
+        if self._index_worker is None or not self._index_worker.isRunning():
+            self.idx_bar.setVisible(False)
+            self.idx_bar.setRange(0, 100)
+        if errors:
+            msg = "\n".join(f"{Path(p).name}: {err}" for p, err in errors[:5])
+            QMessageBox.warning(self, tr("error_prefix"), msg)
         added = False
-        for c in candidates:
-            if c in self._files:
+        for meta in metas:
+            if meta.path in self._files:
                 continue
-            try:
-                meta = open_big_file(c, build_full=False)
-            except Exception as exc:
-                QMessageBox.warning(self, tr("error_prefix"), f"{Path(c).name}: {exc}")
-                continue
-            self._files[c] = meta
+            self._files[meta.path] = meta
             item = QListWidgetItem(self._format_file_label(meta))
-            item.setData(Qt.ItemDataRole.UserRole, c)
-            item.setToolTip(c)
+            item.setData(Qt.ItemDataRole.UserRole, meta.path)
+            item.setToolTip(meta.path)
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             item.setCheckState(Qt.CheckState.Checked)
             self.files_list.addItem(item)
@@ -981,16 +1040,21 @@ class BigDataView(QWidget):
             self.paths_changed.emit(list(self._files.keys()))
             if self.files_list.currentRow() < 0 and self.files_list.count() > 0:
                 self.files_list.setCurrentRow(0)
-            # Auto-queue fast Block-Bloom indexing in background for all loaded DBs
-            for p, m in self._files.items():
-                if not m.has_bloom and p != self._active_path and p not in self._bloom_queue:
-                    self._bloom_queue.append(p)
+            self.build_all_fast_indexes()
+
+    def _on_batch_open_failed(self, msg: str) -> None:
+        if self._index_worker is None or not self._index_worker.isRunning():
+            self.idx_bar.setVisible(False)
+            self.idx_bar.setRange(0, 100)
+        QMessageBox.warning(self, tr("error_prefix"), msg)
 
     def _clear_files(self) -> None:
         cancel_big_index()
         cancel_big_search()
         self._bloom_queue.clear()
         self._edit_buf.clear()
+        self._file_hit_badges.clear()
+        self._last_polled_badges.clear()
         self._set_edit_mode_ui(False)
         self._files.clear()
         self._active_path = None
@@ -1047,7 +1111,9 @@ class BigDataView(QWidget):
         self._switch_to_browse()
         self._update_browse_status(meta)
 
-        if not meta.fully_indexed or not meta.has_bloom:
+        if (not meta.fully_indexed or not meta.has_bloom) and (
+            self._index_worker is None or not self._index_worker.isRunning()
+        ):
             self._start_bg_index(path, build_bloom=True)
 
     def _populate_columns(self, headers: list[str]) -> None:
@@ -1084,15 +1150,32 @@ class BigDataView(QWidget):
             cols=len(meta.headers),
         ))
 
-    # -- background sparse indexing ------------------------------------------
+    # -- background sparse + Bloom indexing ----------------------------------
 
     def build_all_fast_indexes(self) -> None:
         targets = [p for p, m in self._files.items() if not m.has_bloom]
         if not targets:
-            # Already built for all loaded files
             return
-        self._bloom_queue = targets
-        self._next_bloom_in_queue()
+        if self._active_path and self._active_path in targets:
+            targets.remove(self._active_path)
+            targets.insert(0, self._active_path)
+        self._bloom_queue.clear()
+        if self._index_worker is not None and self._index_worker.isRunning():
+            if isinstance(self._index_worker, _BigBuildAllWorker) and set(targets).issubset(
+                set(self._index_worker.paths)
+            ):
+                return
+            cancel_big_index()
+            self._index_worker.wait(1500)
+        self._index_worker = _BigBuildAllWorker(targets, build_bloom=True, parent=self)
+        self._index_worker.completed.connect(self._on_build_all_done)
+        self._index_worker.failed.connect(self._on_index_failed)
+        self.idx_bar.setRange(0, 100)
+        self.idx_bar.setValue(0)
+        self.idx_bar.setVisible(True)
+        self.idx_cancel_btn.setVisible(True)
+        self._idx_poll.start()
+        self._index_worker.start()
 
     def _next_bloom_in_queue(self) -> None:
         while self._bloom_queue:
@@ -1121,11 +1204,29 @@ class BigDataView(QWidget):
         if total > 0:
             pct = int((done * 100) / total)
             self.idx_bar.setValue(min(100, pct))
-            name = Path(self._index_worker.path).name if self._index_worker else ""
+            if isinstance(self._index_worker, _BigBuildAllWorker):
+                n = len(self._index_worker.paths)
+                name = Path(self._index_worker.paths[0]).name if n == 1 else f"{n} DBs"
+            elif isinstance(self._index_worker, _BigIndexWorker):
+                name = Path(self._index_worker.path).name
+            else:
+                name = ""
             self.status_lbl.setText(tr(
                 "bd_indexing_status",
                 name=name, done=human_size(done), total=human_size(total), rows=f"{rows:,}",
             ))
+
+    def _on_build_all_done(self, metas: list[BigFileMeta]) -> None:
+        self._idx_poll.stop()
+        self.idx_bar.setVisible(False)
+        self.idx_cancel_btn.setVisible(False)
+        for meta in metas:
+            self._files[meta.path] = meta
+            if self._active_path == meta.path:
+                self.browse_model.update_row_count(meta)
+                if self._mode == "browse":
+                    self._update_browse_status(meta)
+        self._refresh_file_labels()
 
     def _on_index_done(self, meta: BigFileMeta) -> None:
         self._idx_poll.stop()
@@ -1246,10 +1347,16 @@ class BigDataView(QWidget):
                 self.export_btn.setVisible(True)
 
         pf_hits = snap["per_file_hits"]
+        badges_changed = False
         for i, p in enumerate(self._search_targets):
             if i < len(pf_hits):
-                self._file_hit_badges[p] = pf_hits[i]
-        self._refresh_file_labels()
+                cnt = pf_hits[i]
+                if self._last_polled_badges.get(p) != cnt:
+                    self._last_polled_badges[p] = cnt
+                    self._file_hit_badges[p] = cnt
+                    badges_changed = True
+        if badges_changed:
+            self._refresh_file_labels()
 
         bd = snap["bytes_done"]
         bt = snap["bytes_total"]
@@ -1625,6 +1732,8 @@ class BigDataView(QWidget):
         self._search_poll.stop()
         cancel_big_index()
         cancel_big_search()
+        if self._open_worker is not None and self._open_worker.isRunning():
+            self._open_worker.wait(1500)
         if self._index_worker is not None and self._index_worker.isRunning():
             self._index_worker.wait(1500)
         if self._search_worker is not None and self._search_worker.isRunning():

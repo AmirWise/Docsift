@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "docsift"
-version = "0.7.5"
+version = "0.8.0"
 description = "Fast, modern, offline full-text document search powered by Rust + SQLite FTS5 + Qt"
 readme = "README.md"
 license = { text = "MIT" }

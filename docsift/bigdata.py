@@ -52,9 +52,7 @@ class BigSearchResponse:
     per_file_hits: list[int] = field(default_factory=list)
 
 
-def open_big_file(path: str | Path, build_full: bool = False, build_bloom: bool = False) -> BigFileMeta:
-    p = str(path)
-    info = CORE.big_open(p, bigdata_cache_dir(), build_full=build_full, build_bloom=build_bloom)
+def _meta_from_info(p: str, info: dict) -> BigFileMeta:
     return BigFileMeta(
         path=p,
         name=Path(p).name,
@@ -66,6 +64,41 @@ def open_big_file(path: str | Path, build_full: bool = False, build_bloom: bool 
         has_bloom=info.get("has_bloom", False),
         headers=info["headers"],
     )
+
+
+def open_big_file(path: str | Path, build_full: bool = False, build_bloom: bool = False) -> BigFileMeta:
+    p = str(path)
+    info = CORE.big_open(p, bigdata_cache_dir(), build_full=build_full, build_bloom=build_bloom)
+    return _meta_from_info(p, info)
+
+
+def open_big_files_batch(
+    paths_list: list[str | Path],
+) -> tuple[list[BigFileMeta], list[tuple[str, str]]]:
+    """Open multiple massive files in parallel natively in Rust."""
+    strs = [str(p) for p in paths_list]
+    if not strs:
+        return [], []
+    rows = CORE.big_open_batch(strs, bigdata_cache_dir())
+    metas: list[BigFileMeta] = []
+    errors: list[tuple[str, str]] = []
+    for p, info, err in rows:
+        if info is not None:
+            metas.append(_meta_from_info(p, info))
+        else:
+            errors.append((p, err or "open failed"))
+    return metas, errors
+
+
+def build_all_indexes(
+    paths_list: list[str | Path], build_bloom: bool = True
+) -> list[BigFileMeta]:
+    """Build Sparse + Block-Bloom indexes across all provided files natively in Rust."""
+    strs = [str(p) for p in paths_list]
+    if not strs:
+        return []
+    infos = CORE.big_build_all(strs, bigdata_cache_dir(), build_bloom=build_bloom)
+    return [_meta_from_info(info["path"], info) for info in infos]
 
 
 def read_big_rows(path: str | Path, start_row: int, count: int = 200) -> list[tuple[int, list[str]]]:

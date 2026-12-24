@@ -138,8 +138,8 @@ class Database:
         c.execute("PRAGMA journal_mode = WAL")
         c.execute("PRAGMA synchronous = NORMAL")
         c.execute("PRAGMA temp_store = MEMORY")
-        c.execute("PRAGMA cache_size = -32000")  # ~32 MB
-        c.execute("PRAGMA mmap_size = 134217728")  # 128 MB memory-mapped I/O
+        c.execute("PRAGMA cache_size = -131072")  # ~128 MB
+        c.execute("PRAGMA mmap_size = 536870912")  # 512 MB memory-mapped I/O
 
     def _ensure_schema(self) -> None:
         self.conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")

@@ -8,11 +8,11 @@ use std::thread;
 use std::time::UNIX_EPOCH;
 
 use crate::bloom::{
-    self, BlockBitset, BLOOM_BLOCK_BYTES, BLOOM_SEG_BLOCKS,
+    self, BlockBitset, BLOOM_BLOCK_BYTES, BLOOM_SEG_BLOCKS, BLOOM_WORDS,
 };
 use crate::text::normalize_text;
 
-const DEFAULT_STRIDE: u64 = 4096;
+const DEFAULT_STRIDE: u64 = 1024;
 const SCAN_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const SEARCH_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -78,7 +78,8 @@ pub struct BigFileIndex {
     pub headers: Vec<String>,
     pub data_start_offset: u64,
     pub stride: u64,
-    pub checkpoints: Vec<u64>,
+    /// `(row_number, byte_offset)` checkpoints sorted ascending for O(log N) binary search.
+    pub checkpoints: Vec<(u64, u64)>,
     pub total_rows: u64,
     pub fully_indexed: bool,
     pub has_bloom: bool,
@@ -436,9 +437,17 @@ fn cache_file_path(cache_dir: &str, path: &str, size: u64, mtime: u64) -> PathBu
 
 fn load_cached_index(cache_path: &Path, path: &str, size: u64, mtime: u64) -> Option<BigFileIndex> {
     let raw = fs::read(cache_path).ok()?;
-    if raw.len() < 32 || &raw[0..6] != b"DIDX01" {
+    if raw.len() < 32 {
         return None;
     }
+    let magic = &raw[0..6];
+    let is_v2 = if magic == b"DIDX02" {
+        true
+    } else if magic == b"DIDX01" {
+        false
+    } else {
+        return None;
+    };
     let mut off = 6usize;
     let rd_u64 = |b: &[u8], o: &mut usize| -> Option<u64> {
         if *o + 8 > b.len() { return None; }
@@ -475,8 +484,16 @@ fn load_cached_index(cache_path: &Path, path: &str, size: u64, mtime: u64) -> Op
     }
     let n_cp = rd_u32(&raw, &mut off)? as usize;
     let mut checkpoints = Vec::with_capacity(n_cp);
-    for _ in 0..n_cp {
-        checkpoints.push(rd_u64(&raw, &mut off)?);
+    if is_v2 {
+        for _ in 0..n_cp {
+            let r = rd_u64(&raw, &mut off)?;
+            let cp = rd_u64(&raw, &mut off)?;
+            checkpoints.push((r, cp));
+        }
+    } else {
+        for i in 0..n_cp {
+            checkpoints.push((i as u64 * stride, rd_u64(&raw, &mut off)?));
+        }
     }
     Some(BigFileIndex {
         path: path.to_string(),
@@ -499,8 +516,8 @@ fn save_cached_index(cache_path: &Path, idx: &BigFileIndex) {
     if let Some(parent) = cache_path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let mut out = Vec::with_capacity(64 + idx.checkpoints.len() * 8);
-    out.extend_from_slice(b"DIDX01");
+    let mut out = Vec::with_capacity(64 + idx.checkpoints.len() * 16);
+    out.extend_from_slice(b"DIDX02");
     out.extend_from_slice(&idx.file_size.to_le_bytes());
     out.extend_from_slice(&idx.mtime_secs.to_le_bytes());
     out.push(idx.delimiter);
@@ -515,12 +532,31 @@ fn save_cached_index(cache_path: &Path, idx: &BigFileIndex) {
         out.extend_from_slice(h.as_bytes());
     }
     out.extend_from_slice(&(idx.checkpoints.len() as u32).to_le_bytes());
-    for &cp in &idx.checkpoints {
+    for &(r, cp) in &idx.checkpoints {
+        out.extend_from_slice(&r.to_le_bytes());
         out.extend_from_slice(&cp.to_le_bytes());
     }
     if let Ok(mut f) = File::create(cache_path) {
         let _ = f.write_all(&out);
     }
+}
+
+#[inline]
+fn lookup_cp_by_row(idx: &BigFileIndex, target_row: u64) -> (u64, u64) {
+    if idx.checkpoints.is_empty() {
+        return (0, idx.data_start_offset);
+    }
+    let pos = idx.checkpoints.partition_point(|&(r, _)| r <= target_row);
+    idx.checkpoints[pos.saturating_sub(1)]
+}
+
+#[inline]
+fn lookup_cp_by_offset(idx: &BigFileIndex, target_offset: u64) -> (u64, u64) {
+    if idx.checkpoints.is_empty() {
+        return (0, idx.data_start_offset);
+    }
+    let pos = idx.checkpoints.partition_point(|&(_, off)| off <= target_offset);
+    idx.checkpoints[pos.saturating_sub(1)]
 }
 
 /// Quickly open a massive file (reads only first 128 KB or loads `.didx` cache) so the UI renders in <5ms.
@@ -619,13 +655,92 @@ pub fn open_big_file(path_str: &str, cache_dir: &str) -> Result<Arc<BigFileIndex
         headers,
         data_start_offset,
         stride: DEFAULT_STRIDE,
-        checkpoints: vec![data_start_offset],
+        checkpoints: vec![(0, data_start_offset)],
         total_rows: est_rows,
         fully_indexed: file_size <= sample.len() as u64,
         has_bloom: bloom::has_valid_bloom(cache_dir, path_str, file_size, mtime_secs),
     });
     store().lock().unwrap().insert(path_str.to_string(), Arc::clone(&idx));
     Ok(idx)
+}
+
+/// Open dozens of multi-GB DB files in parallel across CPU cores in milliseconds.
+pub fn open_big_files_batch(
+    paths: &[String],
+    cache_dir: &str,
+) -> Vec<(String, Result<Arc<BigFileIndex>, String>)> {
+    if paths.len() <= 1 {
+        return paths
+            .iter()
+            .map(|p| (p.clone(), open_big_file(p, cache_dir)))
+            .collect();
+    }
+    let workers = thread::available_parallelism()
+        .map(|p| p.get().clamp(2, 12))
+        .unwrap_or(4)
+        .min(paths.len());
+    let next_i = AtomicUsize::new(0);
+    let results: Mutex<Vec<Option<Result<Arc<BigFileIndex>, String>>>> =
+        Mutex::new((0..paths.len()).map(|_| None).collect());
+
+    thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| loop {
+                let i = next_i.fetch_add(1, Ordering::Relaxed);
+                if i >= paths.len() {
+                    break;
+                }
+                let r = open_big_file(&paths[i], cache_dir);
+                results.lock().unwrap()[i] = Some(r);
+            });
+        }
+    });
+
+    results
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .enumerate()
+        .map(|(i, opt)| (paths[i].clone(), opt.unwrap()))
+        .collect()
+}
+
+/// Build sparse + Bloom indexes sequentially over multiple files (each file uses all cores internally).
+pub fn build_all_indexes(
+    paths: &[String],
+    cache_dir: &str,
+    build_bloom: bool,
+) -> Result<Vec<Arc<BigFileIndex>>, String> {
+    CANCEL_INDEX.store(false, Ordering::SeqCst);
+    let opened = open_big_files_batch(paths, cache_dir);
+    let mut base_list = Vec::with_capacity(opened.len());
+    let mut total_bytes = 0u64;
+    for (_p, res) in opened {
+        let idx = res?;
+        if !idx.fully_indexed || (build_bloom && !idx.has_bloom) {
+            total_bytes += idx.file_size;
+        }
+        base_list.push(idx);
+    }
+
+    IDX_BYTES_TOTAL.store(total_bytes, Ordering::Relaxed);
+    IDX_BYTES_DONE.store(0, Ordering::Relaxed);
+    IDX_ROWS_DONE.store(0, Ordering::Relaxed);
+
+    let mut out = Vec::with_capacity(base_list.len());
+    let mut base_done = 0u64;
+    let mut base_rows = 0u64;
+    for idx in base_list {
+        if idx.fully_indexed && (!build_bloom || idx.has_bloom) {
+            out.push(idx);
+            continue;
+        }
+        let finished = build_index_with_progress_base(&idx.path, cache_dir, build_bloom, base_done, base_rows, Some(total_bytes))?;
+        base_done += finished.file_size;
+        base_rows += finished.total_rows;
+        out.push(finished);
+    }
+    Ok(out)
 }
 
 /// Stream the entire file in 4 MB chunks to build the exact sparse row->byte-offset index.
@@ -682,10 +797,492 @@ fn flush_bloom_batch(
     Ok(())
 }
 
+/// Lock-free multi-core parallel index + Block-Bloom v3 builder (for files >= 2 MB without cross-boundary multi-line quotes).
+fn build_index_parallel_fast(
+    base: &BigFileIndex,
+    cache_dir: &str,
+    build_bloom: bool,
+    global_bytes_base: u64,
+    global_rows_base: u64,
+) -> Result<Option<Arc<BigFileIndex>>, String> {
+    let workers = thread::available_parallelism()
+        .map(|p| p.get().clamp(2, 10))
+        .unwrap_or(4);
+    let num_bloom_blocks = ((base.file_size + BLOOM_BLOCK_BYTES - 1) / BLOOM_BLOCK_BYTES).max(1);
+
+    let mut bloom_paths: Option<(PathBuf, PathBuf)> = None;
+    let mut bloom_file: Option<File> = None;
+    if build_bloom && !cache_dir.is_empty() {
+        let (tmp_p, final_p) = bloom::bloom_atomic_save_temp_path(
+            cache_dir,
+            &base.path,
+            base.file_size,
+            base.mtime_secs,
+        );
+        let mut bf = File::create(&tmp_p).map_err(|e| format!("bloom create failed: {e}"))?;
+        bloom::write_bloom_header(&mut bf, base.file_size, base.mtime_secs, num_bloom_blocks)?;
+        bloom_paths = Some((tmp_p, final_p));
+        bloom_file = Some(bf);
+    }
+
+    let cleanup_tmp = |paths: &Option<(PathBuf, PathBuf)>| {
+        if let Some((tmp_p, _)) = paths {
+            let _ = fs::remove_file(tmp_p);
+        }
+    };
+
+    let mut all_checkpoints: Vec<(u64, u64)> = vec![(0, base.data_start_offset)];
+    let mut total_rows = 0u64;
+    let mut seg_start_blk = 0u64;
+
+    let max_seg_cnt = (num_bloom_blocks as usize).min(BLOOM_SEG_BLOCKS);
+    let mut flat_words: Vec<u64> = if bloom_file.is_some() {
+        vec![0u64; max_seg_cnt * BLOOM_WORDS]
+    } else {
+        Vec::new()
+    };
+    let mut seg_transpose_buf: Vec<u8> = Vec::new();
+    let check_quotes = base.delimiter != 0;
+
+    while seg_start_blk < num_bloom_blocks {
+        if CANCEL_INDEX.load(Ordering::Relaxed) {
+            drop(bloom_file);
+            cleanup_tmp(&bloom_paths);
+            return Err("cancelled".to_string());
+        }
+        let seg_cnt = ((num_bloom_blocks - seg_start_blk) as usize).min(BLOOM_SEG_BLOCKS);
+        let seg_workers = workers.min(seg_cnt.max(1));
+        let blks_per_w = (seg_cnt + seg_workers - 1) / seg_workers;
+
+        if bloom_file.is_some() {
+            flat_words[..seg_cnt * BLOOM_WORDS].fill(0);
+        }
+
+        struct WorkerRes {
+            rows: u64,
+            local_cps: Vec<(u64, u64)>, // (local_row_idx, abs_byte_off)
+        }
+
+        let mut worker_ranges: Vec<(u64, u64, u64, usize, usize)> = Vec::with_capacity(seg_workers);
+        for w in 0..seg_workers {
+            let lb0 = w * blks_per_w;
+            if lb0 >= seg_cnt {
+                break;
+            }
+            let lb1 = ((w + 1) * blks_per_w).min(seg_cnt);
+            let b0 = seg_start_blk + lb0 as u64;
+            let b1 = seg_start_blk + lb1 as u64;
+            let raw_start = (b0 * BLOOM_BLOCK_BYTES).max(base.data_start_offset);
+            let raw_end = (b1 * BLOOM_BLOCK_BYTES).min(base.file_size);
+            worker_ranges.push((b0, raw_start, raw_end, lb0, lb1));
+        }
+
+        let actual_w = worker_ranges.len();
+        let mut worker_results: Vec<Option<WorkerRes>> = (0..actual_w).map(|_| None).collect();
+        let odd_quote_hit = AtomicBool::new(false);
+        let err_flag: Mutex<Option<String>> = Mutex::new(None);
+
+        // Prepare disjoint `&mut [u64]` slices safely for zero-lock worker hashing
+        let mut seg_slices: Vec<&mut [u64]> = Vec::with_capacity(actual_w);
+        if bloom_file.is_some() {
+            let mut rem = &mut flat_words[..seg_cnt * BLOOM_WORDS];
+            for &(_, _, _, lb0, lb1) in &worker_ranges {
+                let take_words = (lb1 - lb0) * BLOOM_WORDS;
+                let (head, tail) = rem.split_at_mut(take_words);
+                seg_slices.push(head);
+                rem = tail;
+            }
+        }
+
+        let result_slots: Vec<Mutex<Option<WorkerRes>>> =
+            worker_results.iter_mut().map(|_| Mutex::new(None)).collect();
+
+        thread::scope(|s| {
+            let mut slice_iter = seg_slices.into_iter();
+            for (w_idx, &(w_b0, raw_start, raw_end, _, _)) in worker_ranges.iter().enumerate() {
+                let w_slice_opt = slice_iter.next();
+                let res_slot = &result_slots[w_idx];
+                let odd_flag = &odd_quote_hit;
+                let err_box = &err_flag;
+
+                s.spawn(move || {
+                    let mut w_slice = w_slice_opt;
+                    if raw_start >= raw_end {
+                        *res_slot.lock().unwrap() = Some(WorkerRes {
+                            rows: 0,
+                            local_cps: Vec::new(),
+                        });
+                        return;
+                    }
+                    let Ok(mut wf) = File::open(&base.path) else {
+                        *err_box.lock().unwrap() = Some("open failed".to_string());
+                        return;
+                    };
+
+                    let mut start = raw_start;
+                    if start > base.data_start_offset {
+                        if wf.seek(SeekFrom::Start(start - 1)).is_err() {
+                            *err_box.lock().unwrap() = Some("seek failed".to_string());
+                            return;
+                        }
+                        let mut skip_buf = [0u8; 4096];
+                        let mut found_nl = false;
+                        loop {
+                            let Ok(n) = wf.read(&mut skip_buf) else { break };
+                            if n == 0 {
+                                start = base.file_size;
+                                break;
+                            }
+                            if let Some(p) = skip_buf[..n].iter().position(|&b| b == b'\n') {
+                                start = (start - 1) + p as u64 + 1;
+                                found_nl = true;
+                                break;
+                            }
+                            start += n as u64;
+                            if start >= raw_end {
+                                break;
+                            }
+                        }
+                        if !found_nl && start >= raw_end {
+                            *res_slot.lock().unwrap() = Some(WorkerRes {
+                                rows: 0,
+                                local_cps: Vec::new(),
+                            });
+                            return;
+                        }
+                    }
+
+                    if start >= raw_end || wf.seek(SeekFrom::Start(start)).is_err() {
+                        *res_slot.lock().unwrap() = Some(WorkerRes {
+                            rows: 0,
+                            local_cps: Vec::new(),
+                        });
+                        return;
+                    }
+
+                    let mut buf = vec![0u8; 2 * 1024 * 1024 + 65536];
+                    let mut carry = Vec::<u8>::with_capacity(4096);
+                    let mut cursor = start;
+                    let mut w_rows = 0u64;
+                    let mut w_quotes = 0u64;
+                    let mut local_cps = Vec::<(u64, u64)>::new();
+                    let mut reached_end = false;
+
+                    while !reached_end && cursor < raw_end {
+                        if CANCEL_INDEX.load(Ordering::Relaxed) || odd_flag.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let mut read_target = (2 * 1024 * 1024usize).min((raw_end - cursor) as usize + 65536);
+                        if raw_end - cursor <= 2 * 1024 * 1024 {
+                            read_target = ((raw_end - cursor) as usize) + 65536;
+                        }
+                        read_target = read_target.min(buf.len());
+                        let mut n_tot = 0usize;
+                        while n_tot < read_target {
+                            match wf.read(&mut buf[n_tot..read_target]) {
+                                Ok(0) => break,
+                                Ok(n) => n_tot += n,
+                                Err(_) => break,
+                            }
+                        }
+                        if n_tot == 0 {
+                            break;
+                        }
+
+                        // Find end of scan region: stop right after the newline covering `raw_end`
+                        let rem_to_end = (raw_end - cursor) as usize;
+                        let scan_len = if n_tot <= rem_to_end {
+                            if n_tot < read_target {
+                                reached_end = true;
+                                n_tot
+                            } else {
+                                // Process complete lines up to last \n in chunk
+                                match buf[..n_tot].iter().rposition(|&b| b == b'\n') {
+                                    Some(p) => p + 1,
+                                    None => n_tot,
+                                }
+                            }
+                        } else {
+                            reached_end = true;
+                            match buf[rem_to_end..n_tot].iter().position(|&b| b == b'\n') {
+                                Some(p) => rem_to_end + p + 1,
+                                None => n_tot,
+                            }
+                        };
+
+                        let chunk = &buf[..scan_len];
+                        if check_quotes && chunk.contains(&b'"') {
+                            w_quotes += chunk.iter().filter(|&&b| b == b'"').count() as u64;
+                        }
+
+                        // Single pass: count lines + coalesce Bloom hashing per block!
+                        let mut pos = 0usize;
+                        let mut blk_run_start = 0usize;
+                        let mut cur_run_blk = (cursor + if carry.is_empty() { 0 } else { 0 }) / BLOOM_BLOCK_BYTES;
+                        let _ = &mut cur_run_blk;
+
+                        if !carry.is_empty() {
+                            if let Some(rel_nl) = chunk.iter().position(|&b| b == b'\n') {
+                                let line_abs = cursor - carry.len() as u64;
+                                carry.extend_from_slice(&chunk[..rel_nl + 1]);
+                                if let Some(ref mut flat) = w_slice {
+                                    let b_id = (line_abs / BLOOM_BLOCK_BYTES).saturating_sub(w_b0) as usize;
+                                    if (b_id + 1) * BLOOM_WORDS <= flat.len() {
+                                        let dst: &mut [u64; BLOOM_WORDS] = (&mut flat
+                                            [b_id * BLOOM_WORDS..(b_id + 1) * BLOOM_WORDS])
+                                            .try_into()
+                                            .unwrap();
+                                        bloom::hash_block_into(&carry, base.delimiter, base.is_win1256, dst);
+                                    }
+                                }
+                                carry.clear();
+                                w_rows += 1;
+                                if w_rows % base.stride == 0 {
+                                    local_cps.push((w_rows, cursor + rel_nl as u64 + 1));
+                                }
+                                pos = rel_nl + 1;
+                                blk_run_start = pos;
+                            } else {
+                                carry.extend_from_slice(chunk);
+                                cursor += scan_len as u64;
+                                if reached_end && !carry.is_empty() {
+                                    let line_abs = cursor - carry.len() as u64;
+                                    if let Some(ref mut flat) = w_slice {
+                                        let b_id = (line_abs / BLOOM_BLOCK_BYTES).saturating_sub(w_b0) as usize;
+                                        if (b_id + 1) * BLOOM_WORDS <= flat.len() {
+                                            let dst: &mut [u64; BLOOM_WORDS] = (&mut flat
+                                                [b_id * BLOOM_WORDS..(b_id + 1) * BLOOM_WORDS])
+                                                .try_into()
+                                                .unwrap();
+                                            bloom::hash_block_into(&carry, base.delimiter, base.is_win1256, dst);
+                                        }
+                                    }
+                                    w_rows += 1;
+                                    carry.clear();
+                                }
+                                continue;
+                            }
+                        }
+
+                        if pos < scan_len {
+                            cur_run_blk = (cursor + pos as u64) / BLOOM_BLOCK_BYTES;
+                        }
+                        let mut lines_added_batch = 0u64;
+                        let tail_slice = &chunk[pos..];
+                        // Fast `\n` iteration via slice search (LLVM compiles `.position` to SIMD `pcmpeqb`!)
+                        let mut rel = 0usize;
+                        while rel < tail_slice.len() {
+                            if let Some(nl_off) = tail_slice[rel..].iter().position(|&b| b == b'\n') {
+                                let line_end_abs_in_chunk = pos + rel + nl_off + 1;
+                                let next_line_abs = cursor + line_end_abs_in_chunk as u64;
+                                let next_blk = next_line_abs / BLOOM_BLOCK_BYTES;
+                                w_rows += 1;
+                                lines_added_batch += 1;
+                                if w_rows % base.stride == 0 {
+                                    local_cps.push((w_rows, next_line_abs));
+                                }
+                                if next_blk > cur_run_blk && line_end_abs_in_chunk > blk_run_start {
+                                    if let Some(ref mut flat) = w_slice {
+                                        let b_id = cur_run_blk.saturating_sub(w_b0) as usize;
+                                        if (b_id + 1) * BLOOM_WORDS <= flat.len() {
+                                            let dst: &mut [u64; BLOOM_WORDS] = (&mut flat
+                                                [b_id * BLOOM_WORDS..(b_id + 1) * BLOOM_WORDS])
+                                                .try_into()
+                                                .unwrap();
+                                            bloom::hash_block_into(
+                                                &chunk[blk_run_start..line_end_abs_in_chunk],
+                                                base.delimiter,
+                                                base.is_win1256,
+                                                dst,
+                                            );
+                                        }
+                                    }
+                                    blk_run_start = line_end_abs_in_chunk;
+                                    cur_run_blk = next_blk;
+                                }
+                                rel += nl_off + 1;
+                            } else {
+                                // Partial line or trailing EOF bytes without \n
+                                let rem_start = pos + rel;
+                                if rem_start < scan_len {
+                                    if reached_end {
+                                        if chunk[rem_start..scan_len].iter().any(|&b| b != b'\r') {
+                                            if let Some(ref mut flat) = w_slice {
+                                                let b_id = ((cursor + rem_start as u64) / BLOOM_BLOCK_BYTES)
+                                                    .saturating_sub(w_b0) as usize;
+                                                if (b_id + 1) * BLOOM_WORDS <= flat.len() {
+                                                    let dst: &mut [u64; BLOOM_WORDS] = (&mut flat
+                                                        [b_id * BLOOM_WORDS..(b_id + 1) * BLOOM_WORDS])
+                                                        .try_into()
+                                                        .unwrap();
+                                                    bloom::hash_block_into(
+                                                        &chunk[blk_run_start..scan_len],
+                                                        base.delimiter,
+                                                        base.is_win1256,
+                                                        dst,
+                                                    );
+                                                }
+                                            }
+                                            w_rows += 1;
+                                            lines_added_batch += 1;
+                                            blk_run_start = scan_len;
+                                        }
+                                    } else {
+                                        if blk_run_start < rem_start {
+                                            if let Some(ref mut flat) = w_slice {
+                                                let b_id = cur_run_blk.saturating_sub(w_b0) as usize;
+                                                if (b_id + 1) * BLOOM_WORDS <= flat.len() {
+                                                    let dst: &mut [u64; BLOOM_WORDS] = (&mut flat
+                                                        [b_id * BLOOM_WORDS..(b_id + 1) * BLOOM_WORDS])
+                                                        .try_into()
+                                                        .unwrap();
+                                                    bloom::hash_block_into(
+                                                        &chunk[blk_run_start..rem_start],
+                                                        base.delimiter,
+                                                        base.is_win1256,
+                                                        dst,
+                                                    );
+                                                }
+                                            }
+                                            blk_run_start = rem_start;
+                                        }
+                                        carry.extend_from_slice(&chunk[rem_start..scan_len]);
+                                    }
+                                }
+                                break;
+                            }
+                        }
+
+                        if blk_run_start < scan_len && carry.is_empty() {
+                            if let Some(ref mut flat) = w_slice {
+                                let b_id = cur_run_blk.saturating_sub(w_b0) as usize;
+                                if (b_id + 1) * BLOOM_WORDS <= flat.len() {
+                                    let dst: &mut [u64; BLOOM_WORDS] = (&mut flat
+                                        [b_id * BLOOM_WORDS..(b_id + 1) * BLOOM_WORDS])
+                                        .try_into()
+                                        .unwrap();
+                                    bloom::hash_block_into(
+                                        &chunk[blk_run_start..scan_len],
+                                        base.delimiter,
+                                        base.is_win1256,
+                                        dst,
+                                    );
+                                }
+                            }
+                        }
+
+                        // Seek forward if chunk ended early on un-split line (never moves backwards!)
+                        if scan_len < n_tot && !reached_end {
+                            let new_pos = cursor + scan_len as u64;
+                            let _ = wf.seek(SeekFrom::Start(new_pos));
+                        }
+                        cursor += scan_len as u64;
+                        IDX_BYTES_DONE.fetch_add(scan_len as u64, Ordering::Relaxed);
+                        IDX_ROWS_DONE.fetch_add(lines_added_batch, Ordering::Relaxed);
+                    }
+
+                    let is_odd = (w_quotes & 1) != 0;
+                    if is_odd {
+                        odd_flag.store(true, Ordering::Relaxed);
+                    }
+                    *res_slot.lock().unwrap() = Some(WorkerRes {
+                        rows: w_rows,
+                        local_cps,
+                    });
+                });
+            }
+        });
+
+        if CANCEL_INDEX.load(Ordering::Relaxed) {
+            drop(bloom_file);
+            cleanup_tmp(&bloom_paths);
+            return Err("cancelled".to_string());
+        }
+        if let Some(err) = err_flag.into_inner().unwrap() {
+            drop(bloom_file);
+            cleanup_tmp(&bloom_paths);
+            return Err(err);
+        }
+        if odd_quote_hit.load(Ordering::Relaxed) {
+            drop(bloom_file);
+            cleanup_tmp(&bloom_paths);
+            IDX_BYTES_DONE.store(global_bytes_base + base.data_start_offset, Ordering::Relaxed);
+            IDX_ROWS_DONE.store(global_rows_base, Ordering::Relaxed);
+            return Ok(None); // Trigger clean quote-aware sequential fallback
+        }
+
+        for slot in &result_slots {
+            if let Some(wr) = slot.lock().unwrap().take() {
+                for (lr, off) in wr.local_cps {
+                    all_checkpoints.push((total_rows + lr, off));
+                }
+                total_rows += wr.rows;
+            }
+        }
+
+        if let Some(ref mut bf) = bloom_file {
+            bloom::write_transposed_flat_segment(
+                bf,
+                &flat_words[..seg_cnt * BLOOM_WORDS],
+                seg_cnt,
+                &mut seg_transpose_buf,
+            )?;
+        }
+
+        seg_start_blk += seg_cnt as u64;
+    }
+
+    let mut has_bloom = base.has_bloom;
+    if let Some(mut bf) = bloom_file {
+        let _ = bf.flush();
+        drop(bf);
+        if let Some((tmp_p, final_p)) = bloom_paths {
+            let _ = fs::remove_file(&final_p);
+            if fs::rename(&tmp_p, &final_p).is_ok() {
+                has_bloom = true;
+            }
+        }
+    }
+
+    let finished = BigFileIndex {
+        path: base.path.clone(),
+        file_size: base.file_size,
+        mtime_secs: base.mtime_secs,
+        delimiter: base.delimiter,
+        is_jsonl: base.is_jsonl,
+        is_win1256: base.is_win1256,
+        headers: base.headers.clone(),
+        data_start_offset: base.data_start_offset,
+        stride: base.stride,
+        checkpoints: all_checkpoints,
+        total_rows,
+        fully_indexed: true,
+        has_bloom,
+    };
+    if !cache_dir.is_empty() {
+        let cp = cache_file_path(cache_dir, &finished.path, finished.file_size, finished.mtime_secs);
+        save_cached_index(&cp, &finished);
+    }
+    let arc = Arc::new(finished);
+    store().lock().unwrap().insert(base.path.clone(), Arc::clone(&arc));
+    Ok(Some(arc))
+}
+
 fn build_index_internal(
     path_str: &str,
     cache_dir: &str,
     build_bloom: bool,
+) -> Result<Arc<BigFileIndex>, String> {
+    build_index_with_progress_base(path_str, cache_dir, build_bloom, 0, 0, None)
+}
+
+fn build_index_with_progress_base(
+    path_str: &str,
+    cache_dir: &str,
+    build_bloom: bool,
+    global_bytes_base: u64,
+    global_rows_base: u64,
+    global_total_bytes: Option<u64>,
 ) -> Result<Arc<BigFileIndex>, String> {
     CANCEL_INDEX.store(false, Ordering::SeqCst);
     let base = open_big_file(path_str, cache_dir)?;
@@ -693,13 +1290,25 @@ fn build_index_internal(
         return Ok(base);
     }
 
+    if let Some(gtot) = global_total_bytes {
+        IDX_BYTES_TOTAL.store(gtot, Ordering::Relaxed);
+    } else {
+        IDX_BYTES_TOTAL.store(base.file_size, Ordering::Relaxed);
+    }
+    IDX_BYTES_DONE.store(global_bytes_base + base.data_start_offset, Ordering::Relaxed);
+    IDX_ROWS_DONE.store(global_rows_base, Ordering::Relaxed);
+
+    if base.file_size >= 2 * 1024 * 1024 {
+        if let Some(fast_done) =
+            build_index_parallel_fast(&base, cache_dir, build_bloom, global_bytes_base, global_rows_base)?
+        {
+            return Ok(fast_done);
+        }
+    }
+
     let mut f = File::open(path_str).map_err(|e| format!("open failed: {e}"))?;
     f.seek(SeekFrom::Start(base.data_start_offset))
         .map_err(|e| format!("seek failed: {e}"))?;
-
-    IDX_BYTES_TOTAL.store(base.file_size, Ordering::Relaxed);
-    IDX_BYTES_DONE.store(base.data_start_offset, Ordering::Relaxed);
-    IDX_ROWS_DONE.store(0, Ordering::Relaxed);
 
     let num_bloom_blocks = ((base.file_size + BLOOM_BLOCK_BYTES - 1) / BLOOM_BLOCK_BYTES).max(1);
     let mut bloom_paths: Option<(PathBuf, PathBuf)> = None;
@@ -718,7 +1327,7 @@ fn build_index_internal(
     }
 
     let mut buf = vec![0u8; SCAN_CHUNK_BYTES];
-    let mut checkpoints = vec![base.data_start_offset];
+    let mut checkpoints = vec![(0u64, base.data_start_offset)];
     let mut row_count = 0u64;
     let mut abs_offset = base.data_start_offset;
     let mut in_quotes = false;
@@ -852,7 +1461,7 @@ fn build_index_internal(
                     if b == b'\n' {
                         row_count += 1;
                         if row_count % base.stride == 0 {
-                            checkpoints.push(abs_offset + i as u64 + 1);
+                            checkpoints.push((row_count, abs_offset + i as u64 + 1));
                         }
                         last_byte_was_content = false;
                     } else if b != b'\r' {
@@ -864,7 +1473,7 @@ fn build_index_internal(
                     if b == b'\n' && !in_quotes {
                         row_count += 1;
                         if row_count % base.stride == 0 {
-                            checkpoints.push(abs_offset + i as u64 + 1);
+                            checkpoints.push((row_count, abs_offset + i as u64 + 1));
                         }
                     }
                 }
@@ -877,7 +1486,7 @@ fn build_index_internal(
                 } else if b == b'\n' && !in_quotes {
                     row_count += 1;
                     if row_count % base.stride == 0 {
-                        checkpoints.push(abs_offset + i as u64 + 1);
+                        checkpoints.push((row_count, abs_offset + i as u64 + 1));
                     }
                     last_byte_was_content = false;
                 } else if b != b'\r' {
@@ -887,8 +1496,8 @@ fn build_index_internal(
         }
 
         abs_offset += n as u64;
-        IDX_BYTES_DONE.store(abs_offset, Ordering::Relaxed);
-        IDX_ROWS_DONE.store(row_count, Ordering::Relaxed);
+        IDX_BYTES_DONE.store(global_bytes_base + abs_offset, Ordering::Relaxed);
+        IDX_ROWS_DONE.store(global_rows_base + row_count, Ordering::Relaxed);
     }
 
     if last_byte_was_content {
@@ -973,9 +1582,7 @@ pub fn read_big_rows(path_str: &str, start_row: u64, count: usize) -> Result<Vec
         return Ok(Vec::new());
     }
 
-    let cp_idx = ((start_row / idx.stride) as usize).min(idx.checkpoints.len().saturating_sub(1));
-    let seek_off = idx.checkpoints[cp_idx];
-    let mut cur_row = cp_idx as u64 * idx.stride;
+    let (mut cur_row, seek_off) = lookup_cp_by_row(&idx, start_row);
 
     let mut f = File::open(path_str).map_err(|e| format!("open failed: {e}"))?;
     f.seek(SeekFrom::Start(seek_off))
@@ -1119,10 +1726,7 @@ fn resolve_row_span(idx: &BigFileIndex, target_row: u64) -> Result<(u64, u64), S
     if target_row >= idx.total_rows {
         return Err(format!("row {} out of range", target_row));
     }
-    let cp_idx = ((target_row / idx.stride) as usize).min(idx.checkpoints.len().saturating_sub(1));
-    let mut abs_pos = idx.checkpoints[cp_idx];
-    let mut cur_row = cp_idx as u64 * idx.stride;
-
+    let (mut cur_row, mut abs_pos) = lookup_cp_by_row(idx, target_row);
     let mut f = File::open(&idx.path).map_err(|e| format!("open failed: {e}"))?;
     f.seek(SeekFrom::Start(abs_pos)).map_err(|e| format!("seek failed: {e}"))?;
 
@@ -1366,13 +1970,94 @@ const fn has_zero_byte_u64(x: u64) -> bool {
     x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080 != 0
 }
 
+/// Fast 8-byte SWAR forward byte search.
 #[inline]
-fn find_subslice_icase(haystack: &[u8], needle_lower: &[u8]) -> bool {
+fn find_byte_swar(haystack: &[u8], needle: u8) -> Option<usize> {
+    let mask = (needle as u64) * 0x0101_0101_0101_0101;
+    let n = haystack.len();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let w = u64::from_le_bytes(haystack[i..i + 8].try_into().unwrap());
+        let x = w ^ mask;
+        let z = x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080;
+        if z != 0 {
+            return Some(i + (z.trailing_zeros() as usize >> 3));
+        }
+        i += 8;
+    }
+    while i < n {
+        if haystack[i] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Fast 8-byte SWAR backward byte search.
+#[inline]
+fn rfind_byte_swar(haystack: &[u8], needle: u8) -> Option<usize> {
+    let mask = (needle as u64) * 0x0101_0101_0101_0101;
+    let mut end = haystack.len();
+    while end >= 8 {
+        let start = end - 8;
+        let w = u64::from_le_bytes(haystack[start..end].try_into().unwrap());
+        if has_zero_byte_u64(w ^ mask) {
+            for k in (start..end).rev() {
+                if haystack[k] == needle {
+                    return Some(k);
+                }
+            }
+        }
+        end = start;
+    }
+    while end > 0 {
+        end -= 1;
+        if haystack[end] == needle {
+            return Some(end);
+        }
+    }
+    None
+}
+
+/// Exact borrow-free Mycroft SWAR newline counter (processes 32 bytes per iteration).
+#[inline]
+fn count_newlines_swar(buf: &[u8]) -> u64 {
+    const LO7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    const NL_MASK: u64 = (b'\n' as u64) * 0x0101_0101_0101_0101;
+    let mut count = 0u64;
+    let mut i = 0usize;
+    let n = buf.len();
+    while i + 32 <= n {
+        for off in [0usize, 8, 16, 24] {
+            let v = u64::from_ne_bytes(buf[i + off..i + off + 8].try_into().unwrap()) ^ NL_MASK;
+            let eq = !(((v & LO7) + LO7) | v | LO7);
+            count += eq.count_ones() as u64;
+        }
+        i += 32;
+    }
+    while i + 8 <= n {
+        let v = u64::from_ne_bytes(buf[i..i + 8].try_into().unwrap()) ^ NL_MASK;
+        let eq = !(((v & LO7) + LO7) | v | LO7);
+        count += eq.count_ones() as u64;
+        i += 8;
+    }
+    while i < n {
+        if buf[i] == b'\n' {
+            count += 1;
+        }
+        i += 1;
+    }
+    count
+}
+
+#[inline]
+fn find_subslice_icase_pos(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
     if needle_lower.is_empty() {
-        return true;
+        return Some(0);
     }
     if needle_lower.len() > haystack.len() {
-        return false;
+        return None;
     }
     let first = needle_lower[0];
     let first_upper = first.to_ascii_uppercase();
@@ -1391,7 +2076,7 @@ fn find_subslice_icase(haystack: &[u8], needle_lower: &[u8]) -> bool {
             }
             for k in i..i + 8 {
                 if haystack[k] == first && haystack[k + 1..k + nlen].eq_ignore_ascii_case(&needle_lower[1..]) {
-                    return true;
+                    return Some(k);
                 }
             }
             i += 8;
@@ -1410,7 +2095,7 @@ fn find_subslice_icase(haystack: &[u8], needle_lower: &[u8]) -> bool {
                 if (b == first || b == first_upper)
                     && haystack[k + 1..k + nlen].eq_ignore_ascii_case(&needle_lower[1..])
                 {
-                    return true;
+                    return Some(k);
                 }
             }
             i += 8;
@@ -1422,21 +2107,26 @@ fn find_subslice_icase(haystack: &[u8], needle_lower: &[u8]) -> bool {
         if (b == first || b == first_upper)
             && haystack[i + 1..i + nlen].eq_ignore_ascii_case(&needle_lower[1..])
         {
-            return true;
+            return Some(i);
         }
         i += 1;
     }
-    false
+    None
 }
 
 #[inline]
-fn find_subslice_exact(haystack: &[u8], needle: &[u8]) -> bool {
+fn find_subslice_icase(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    find_subslice_icase_pos(haystack, needle_lower).is_some()
+}
+
+#[inline]
+fn find_subslice_exact_pos(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     let nlen = needle.len();
     if nlen == 0 {
-        return true;
+        return Some(0);
     }
     if nlen > haystack.len() {
-        return false;
+        return None;
     }
     // Probe the rarest byte (prefer non-0xD8/0xD9 UTF-8 Persian lead bytes!)
     let mut probe_pos = 0usize;
@@ -1462,7 +2152,7 @@ fn find_subslice_exact(haystack: &[u8], needle: &[u8]) -> bool {
             if haystack[k] == probe {
                 let start = k - probe_pos;
                 if haystack[start..start + nlen] == needle[..] {
-                    return true;
+                    return Some(start);
                 }
             }
         }
@@ -1472,18 +2162,23 @@ fn find_subslice_exact(haystack: &[u8], needle: &[u8]) -> bool {
         if haystack[p] == probe {
             let start = p - probe_pos;
             if haystack[start..start + nlen] == needle[..] {
-                return true;
+                return Some(start);
             }
         }
         p += 1;
     }
-    false
+    None
 }
 
 #[inline]
-fn find_2byte_exact(haystack: &[u8], pair: [u8; 2]) -> bool {
+fn find_subslice_exact(haystack: &[u8], needle: &[u8]) -> bool {
+    find_subslice_exact_pos(haystack, needle).is_some()
+}
+
+#[inline]
+fn find_2byte_exact_pos(haystack: &[u8], pair: [u8; 2]) -> Option<usize> {
     if haystack.len() < 2 {
-        return false;
+        return None;
     }
     let b0 = pair[0];
     let b1 = pair[1];
@@ -1499,25 +2194,47 @@ fn find_2byte_exact(haystack: &[u8], pair: [u8; 2]) -> bool {
         }
         for k in i..i + 8 {
             if haystack[k] == b1 && haystack[k - 1] == b0 {
-                return true;
+                return Some(k - 1);
             }
         }
         i += 8;
     }
     while i < n {
         if haystack[i] == b1 && haystack[i - 1] == b0 {
-            return true;
+            return Some(i - 1);
         }
         i += 1;
     }
-    false
+    None
+}
+
+#[inline]
+fn find_2byte_exact(haystack: &[u8], pair: [u8; 2]) -> bool {
+    find_2byte_exact_pos(haystack, pair).is_some()
 }
 
 #[inline]
 fn has_persian_or_arabic_digits(haystack: &[u8]) -> bool {
     // Persian digits 0..9: DB B0..B9, Arabic-Indic 0..9: D9 A0..A9
-    let mut i = 0usize;
+    // Scan 8 bytes at a time via SWAR for 0xDB / 0xD9 lead bytes.
+    const MASK_DB: u64 = 0xDBDB_DBDB_DBDB_DBDB;
+    const MASK_D9: u64 = 0xD9D9_D9D9_D9D9_D9D9;
     let limit = haystack.len().saturating_sub(1);
+    let mut i = 0usize;
+    while i + 8 <= limit {
+        let w = u64::from_ne_bytes(haystack[i..i + 8].try_into().unwrap());
+        if has_zero_byte_u64(w ^ MASK_DB) || has_zero_byte_u64(w ^ MASK_D9) {
+            for k in i..i + 8 {
+                let b = haystack[k];
+                if (b == 0xDB && (0xB0..=0xB9).contains(&haystack[k + 1]))
+                    || (b == 0xD9 && (0xA0..=0xA9).contains(&haystack[k + 1]))
+                {
+                    return true;
+                }
+            }
+        }
+        i += 8;
+    }
     while i < limit {
         let b = haystack[i];
         if (b == 0xDB && (0xB0..=0xB9).contains(&haystack[i + 1]))
@@ -2085,39 +2802,134 @@ fn line_matches_atoms(
     None
 }
 
-/// Resolve exact row number from byte offset using sparse checkpoints.
-fn resolve_row_number(idx: &BigFileIndex, target_byte_offset: u64) -> u64 {
-    let pos = idx.checkpoints.partition_point(|&cp| cp <= target_byte_offset);
-    let cp_idx = pos.saturating_sub(1);
-    let start_off = idx.checkpoints[cp_idx];
-    let base_row = cp_idx as u64 * idx.stride;
-
+/// Resolve exact row number from byte offset using sparse `(row, byte_offset)` checkpoints
+/// and an optional reusable file handle + scratch buffer (zero extra `File::open` calls!).
+fn resolve_row_number_with_handle(
+    idx: &BigFileIndex,
+    file_opt: Option<&mut File>,
+    target_byte_offset: u64,
+    cp_buf: &mut Vec<u8>,
+) -> u64 {
+    let (base_row, start_off) = lookup_cp_by_offset(idx, target_byte_offset);
     if target_byte_offset <= start_off {
         return base_row;
     }
-
-    let Ok(mut f) = File::open(&idx.path) else {
-        return base_row;
-    };
-    if f.seek(SeekFrom::Start(start_off)).is_err() {
-        return base_row;
-    }
     let to_read = (target_byte_offset - start_off) as usize;
-    let mut buf = vec![0u8; to_read];
-    if f.read_exact(&mut buf).is_err() {
+    cp_buf.resize(to_read, 0);
+
+    let ok = match file_opt {
+        Some(f) => f.seek(SeekFrom::Start(start_off)).is_ok() && f.read_exact(&mut cp_buf[..to_read]).is_ok(),
+        None => match File::open(&idx.path) {
+            Ok(mut f) => f.seek(SeekFrom::Start(start_off)).is_ok() && f.read_exact(&mut cp_buf[..to_read]).is_ok(),
+            Err(_) => false,
+        },
+    };
+    if !ok {
         return base_row;
     }
+
+    let slice = &cp_buf[..to_read];
+    let check_q = idx.delimiter != 0;
+    if !check_q || find_byte_swar(slice, b'"').is_none() {
+        return base_row + count_newlines_swar(slice);
+    }
+
     let mut rows = 0u64;
     let mut in_q = false;
-    let check_q = idx.delimiter != 0;
-    for &b in &buf {
-        if check_q && b == b'"' {
+    for &b in slice {
+        if b == b'"' {
             in_q = !in_q;
         } else if b == b'\n' && !in_q {
             rows += 1;
         }
     }
     base_row + rows
+}
+
+#[derive(Clone)]
+enum JumpAnchor<'a> {
+    Exact(&'a [u8]),
+    IcaseAscii(&'a [u8]),
+    TwoByte([u8; 2]),
+}
+
+/// Build one guaranteed-necessary SWAR byte anchor per OR branch.
+/// Returns `None` if any branch lacks a raw-byte anchor (e.g., pure regex or very short variant-only Persian term).
+fn build_jump_anchors<'a>(branches: &'a [Vec<SearchAtom>]) -> Option<(Vec<JumpAnchor<'a>>, bool)> {
+    if branches.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(branches.len());
+    let mut any_digits = false;
+
+    for branch in branches {
+        let mut best: Option<(usize, JumpAnchor<'a>, bool)> = None;
+        for atom in branch {
+            if let SearchAtom::Term {
+                negated: false,
+                ascii_needle,
+                ascii_has_digits,
+                utf8_anchor,
+                req_2byte,
+                ..
+            } = atom
+            {
+                if let Some(needle) = ascii_needle {
+                    if !needle.is_empty() {
+                        // Prefer non-digit ASCII or long ASCII needles
+                        let score = needle.len() * 10 + if *ascii_has_digits { 0 } else { 5 };
+                        if best.as_ref().is_none_or(|b| score > b.0) {
+                            best = Some((
+                                score,
+                                JumpAnchor::IcaseAscii(needle.as_slice()),
+                                *ascii_has_digits,
+                            ));
+                        }
+                    }
+                } else {
+                    if let Some(anchor) = utf8_anchor {
+                        let score = anchor.len() * 8;
+                        if best.as_ref().is_none_or(|b| score > b.0) {
+                            best = Some((score, JumpAnchor::Exact(anchor.as_slice()), false));
+                        }
+                    } else if let Some(&pair) = req_2byte.first() {
+                        let score = 12usize;
+                        if best.as_ref().is_none_or(|b| score > b.0) {
+                            best = Some((score, JumpAnchor::TwoByte(pair), false));
+                        }
+                    }
+                }
+            }
+        }
+        let (_, anchor, has_dig) = best?;
+        if has_dig {
+            any_digits = true;
+        }
+        out.push(anchor);
+    }
+    Some((out, any_digits))
+}
+
+#[inline]
+fn find_earliest_jump_match(haystack: &[u8], anchors: &[JumpAnchor<'_>]) -> Option<usize> {
+    let mut earliest: Option<usize> = None;
+    for anchor in anchors {
+        let pos = match anchor {
+            JumpAnchor::Exact(bytes) => find_subslice_exact_pos(haystack, bytes),
+            JumpAnchor::IcaseAscii(needle) => find_subslice_icase_pos(haystack, needle),
+            JumpAnchor::TwoByte(pair) => find_2byte_exact_pos(haystack, *pair),
+        };
+        if let Some(p) = pos {
+            earliest = Some(match earliest {
+                Some(cur) => cur.min(p),
+                None => p,
+            });
+            if earliest == Some(0) {
+                return Some(0);
+            }
+        }
+    }
+    earliest
 }
 
 struct SearchActiveGuard;
@@ -2184,11 +2996,25 @@ fn execute_chunk_list(
         .unwrap_or(4)
         .min(chunk_list.len().max(1));
 
+    let jump_plans: Vec<Option<(Vec<JumpAnchor<'_>>, bool)>> = branches_per_file
+        .iter()
+        .enumerate()
+        .map(|(f_idx, branches)| {
+            if indexes[f_idx].is_win1256 {
+                None
+            } else {
+                build_jump_anchors(branches)
+            }
+        })
+        .collect();
+
     thread::scope(|s| {
         for _ in 0..workers {
             s.spawn(|| {
                 let mut buf = Vec::with_capacity(SEARCH_CHUNK_BYTES as usize + 65536);
+                let mut cp_buf = Vec::with_capacity(262_144);
                 let mut scratch = SearchScratch::default();
+                let mut open_files: Vec<Option<File>> = (0..indexes.len()).map(|_| None).collect();
 
                 loop {
                     if CANCEL_SEARCH.load(Ordering::Relaxed)
@@ -2214,9 +3040,14 @@ fn execute_chunk_list(
                         continue;
                     }
 
-                    let Ok(mut f) = File::open(&idx.path) else {
-                        continue;
-                    };
+                    if open_files[f_idx].is_none() {
+                        match File::open(&idx.path) {
+                            Ok(fh) => open_files[f_idx] = Some(fh),
+                            Err(_) => continue,
+                        }
+                    }
+                    let f = open_files[f_idx].as_mut().unwrap();
+
                     let mut start = raw_start;
                     // Align chunk start: if not at data_start_offset, skip partial first line
                     if start > idx.data_start_offset {
@@ -2233,7 +3064,7 @@ fn execute_chunk_list(
                                 start = idx.file_size;
                                 break;
                             }
-                            if let Some(pos) = skip_buf[..n].iter().position(|&b| b == b'\n') {
+                            if let Some(pos) = find_byte_swar(&skip_buf[..n], b'\n') {
                                 start = (start - 1) + pos as u64 + 1;
                                 found_nl = true;
                                 break;
@@ -2274,7 +3105,7 @@ fn execute_chunk_list(
                     let effective_end = if target_local_end >= total_read {
                         total_read
                     } else {
-                        match slice[target_local_end..].iter().position(|&b| b == b'\n') {
+                        match find_byte_swar(&slice[target_local_end..], b'\n') {
                             Some(pos) => target_local_end + pos + 1,
                             None => total_read,
                         }
@@ -2285,74 +3116,216 @@ fn execute_chunk_list(
                     let mut chunk_hits: Vec<BigSearchHit> = Vec::new();
                     let mut paused_at: Option<u64> = None;
 
-                    while pos < scan_slice.len() {
-                        if CANCEL_SEARCH.load(Ordering::Relaxed)
-                            || global_hits.load(Ordering::Relaxed) >= effective_limit
-                        {
-                            break;
+                    // Zero-IO row resolution state within this chunk
+                    let has_quotes = idx.delimiter != 0 && find_byte_swar(scan_slice, b'"').is_some();
+                    let mut chunk_base_row: Option<u64> = None;
+                    let mut counted_to = 0usize;
+                    let mut cum_newlines = 0u64;
+
+                    let jump_anchors_opt = jump_plans[f_idx].as_ref().and_then(|(anchors, has_dig)| {
+                        if !*has_dig || !has_persian_or_arabic_digits(scan_slice) {
+                            Some(anchors.as_slice())
+                        } else {
+                            None
                         }
-                        if file_hit_counts[f_idx].load(Ordering::Relaxed) >= per_file_cap {
-                            let abs_pause = start + pos as u64;
-                            if abs_pause < raw_end {
-                                paused_at = Some(abs_pause);
+                    });
+
+                    if let Some(anchors) = jump_anchors_opt {
+                        // Whole-Chunk SWAR Jump-to-Match across full 8 MB buffer!
+                        while pos < scan_slice.len() {
+                            if CANCEL_SEARCH.load(Ordering::Relaxed)
+                                || global_hits.load(Ordering::Relaxed) >= effective_limit
+                            {
+                                break;
                             }
-                            break;
-                        }
-                        let line_end = match scan_slice[pos..].iter().position(|&b| b == b'\n') {
-                            Some(rel) => pos + rel,
-                            None => scan_slice.len(),
-                        };
-                        let line_bytes = &scan_slice[pos..line_end];
-                        if !line_bytes.is_empty() {
-                            if let Some(mut cells) = line_matches_atoms(
-                                line_bytes,
-                                idx.delimiter,
-                                idx.is_win1256,
-                                branches,
-                                case_sensitive,
-                                whole_word,
-                                &mut scratch,
-                            ) {
-                                let prev_file = file_hit_counts[f_idx].fetch_add(1, Ordering::Relaxed);
-                                if prev_file >= per_file_cap {
-                                    file_hit_counts[f_idx].fetch_sub(1, Ordering::Relaxed);
-                                    let abs_pause = start + pos as u64;
-                                    if abs_pause < raw_end {
-                                        paused_at = Some(abs_pause);
-                                    }
-                                    break;
+                            if file_hit_counts[f_idx].load(Ordering::Relaxed) >= per_file_cap {
+                                let abs_pause = start + pos as u64;
+                                if abs_pause < raw_end {
+                                    paused_at = Some(abs_pause);
                                 }
-                                let prev = global_hits.fetch_add(1, Ordering::Relaxed);
-                                if prev < effective_limit {
-                                    if idx.is_jsonl {
-                                        cells = format_row_cells(line_bytes, idx);
-                                    } else if cells.len() < idx.headers.len() {
-                                        cells.resize(idx.headers.len(), String::new());
+                                break;
+                            }
+                            let Some(rel) = find_earliest_jump_match(&scan_slice[pos..], anchors) else {
+                                pos = scan_slice.len();
+                                break;
+                            };
+                            let match_abs = pos + rel;
+                            let line_start = match rfind_byte_swar(&scan_slice[pos..match_abs], b'\n') {
+                                Some(nl) => pos + nl + 1,
+                                None => pos,
+                            };
+                            let line_end = match find_byte_swar(&scan_slice[match_abs..], b'\n') {
+                                Some(nl) => match_abs + nl,
+                                None => scan_slice.len(),
+                            };
+                            let line_bytes = &scan_slice[line_start..line_end];
+                            if !line_bytes.is_empty() {
+                                if let Some(mut cells) = line_matches_atoms(
+                                    line_bytes,
+                                    idx.delimiter,
+                                    idx.is_win1256,
+                                    branches,
+                                    case_sensitive,
+                                    whole_word,
+                                    &mut scratch,
+                                ) {
+                                    let prev_file = file_hit_counts[f_idx].fetch_add(1, Ordering::Relaxed);
+                                    if prev_file >= per_file_cap {
+                                        file_hit_counts[f_idx].fetch_sub(1, Ordering::Relaxed);
+                                        let abs_pause = start + line_start as u64;
+                                        if abs_pause < raw_end {
+                                            paused_at = Some(abs_pause);
+                                        }
+                                        break;
                                     }
-                                    let abs_byte = start + pos as u64;
-                                    let row_num = if idx.fully_indexed {
-                                        resolve_row_number(idx, abs_byte)
+                                    let prev = global_hits.fetch_add(1, Ordering::Relaxed);
+                                    if prev < effective_limit {
+                                        if idx.is_jsonl {
+                                            cells = format_row_cells(line_bytes, idx);
+                                        } else if cells.len() < idx.headers.len() {
+                                            cells.resize(idx.headers.len(), String::new());
+                                        }
+                                        let abs_byte = start + line_start as u64;
+                                        let row_num = if idx.fully_indexed {
+                                            if !has_quotes {
+                                                let base = *chunk_base_row.get_or_insert_with(|| {
+                                                    resolve_row_number_with_handle(
+                                                        idx,
+                                                        Some(f),
+                                                        start,
+                                                        &mut cp_buf,
+                                                    )
+                                                });
+                                                if line_start > counted_to {
+                                                    cum_newlines += count_newlines_swar(
+                                                        &scan_slice[counted_to..line_start],
+                                                    );
+                                                    counted_to = line_start;
+                                                }
+                                                base + cum_newlines
+                                            } else {
+                                                resolve_row_number_with_handle(
+                                                    idx,
+                                                    Some(f),
+                                                    abs_byte,
+                                                    &mut cp_buf,
+                                                )
+                                            }
+                                        } else {
+                                            let rel_bytes = abs_byte.saturating_sub(idx.data_start_offset);
+                                            let avg = (idx.file_size.saturating_sub(idx.data_start_offset)
+                                                / idx.total_rows.max(1))
+                                            .max(24);
+                                            rel_bytes / avg
+                                        };
+                                        chunk_hits.push(BigSearchHit {
+                                            file_idx: f_idx,
+                                            row_number: row_num,
+                                            byte_offset: abs_byte,
+                                            cells,
+                                        });
                                     } else {
-                                        let rel_bytes = abs_byte.saturating_sub(idx.data_start_offset);
-                                        let avg = (idx.file_size.saturating_sub(idx.data_start_offset)
-                                            / idx.total_rows.max(1))
-                                        .max(24);
-                                        rel_bytes / avg
-                                    };
-                                    chunk_hits.push(BigSearchHit {
-                                        file_idx: f_idx,
-                                        row_number: row_num,
-                                        byte_offset: abs_byte,
-                                        cells,
-                                    });
-                                } else {
-                                    global_hits.fetch_sub(1, Ordering::Relaxed);
-                                    file_hit_counts[f_idx].fetch_sub(1, Ordering::Relaxed);
-                                    break;
+                                        global_hits.fetch_sub(1, Ordering::Relaxed);
+                                        file_hit_counts[f_idx].fetch_sub(1, Ordering::Relaxed);
+                                        break;
+                                    }
                                 }
                             }
+                            pos = (line_end + 1).min(scan_slice.len());
                         }
-                        pos = line_end + 1;
+                    } else {
+                        while pos < scan_slice.len() {
+                            if CANCEL_SEARCH.load(Ordering::Relaxed)
+                                || global_hits.load(Ordering::Relaxed) >= effective_limit
+                            {
+                                break;
+                            }
+                            if file_hit_counts[f_idx].load(Ordering::Relaxed) >= per_file_cap {
+                                let abs_pause = start + pos as u64;
+                                if abs_pause < raw_end {
+                                    paused_at = Some(abs_pause);
+                                }
+                                break;
+                            }
+                            let line_end = match find_byte_swar(&scan_slice[pos..], b'\n') {
+                                Some(rel) => pos + rel,
+                                None => scan_slice.len(),
+                            };
+                            let line_bytes = &scan_slice[pos..line_end];
+                            if !line_bytes.is_empty() {
+                                if let Some(mut cells) = line_matches_atoms(
+                                    line_bytes,
+                                    idx.delimiter,
+                                    idx.is_win1256,
+                                    branches,
+                                    case_sensitive,
+                                    whole_word,
+                                    &mut scratch,
+                                ) {
+                                    let prev_file = file_hit_counts[f_idx].fetch_add(1, Ordering::Relaxed);
+                                    if prev_file >= per_file_cap {
+                                        file_hit_counts[f_idx].fetch_sub(1, Ordering::Relaxed);
+                                        let abs_pause = start + pos as u64;
+                                        if abs_pause < raw_end {
+                                            paused_at = Some(abs_pause);
+                                        }
+                                        break;
+                                    }
+                                    let prev = global_hits.fetch_add(1, Ordering::Relaxed);
+                                    if prev < effective_limit {
+                                        if idx.is_jsonl {
+                                            cells = format_row_cells(line_bytes, idx);
+                                        } else if cells.len() < idx.headers.len() {
+                                            cells.resize(idx.headers.len(), String::new());
+                                        }
+                                        let abs_byte = start + pos as u64;
+                                        let row_num = if idx.fully_indexed {
+                                            if !has_quotes {
+                                                let base = *chunk_base_row.get_or_insert_with(|| {
+                                                    resolve_row_number_with_handle(
+                                                        idx,
+                                                        Some(f),
+                                                        start,
+                                                        &mut cp_buf,
+                                                    )
+                                                });
+                                                if pos > counted_to {
+                                                    cum_newlines += count_newlines_swar(
+                                                        &scan_slice[counted_to..pos],
+                                                    );
+                                                    counted_to = pos;
+                                                }
+                                                base + cum_newlines
+                                            } else {
+                                                resolve_row_number_with_handle(
+                                                    idx,
+                                                    Some(f),
+                                                    abs_byte,
+                                                    &mut cp_buf,
+                                                )
+                                            }
+                                        } else {
+                                            let rel_bytes = abs_byte.saturating_sub(idx.data_start_offset);
+                                            let avg = (idx.file_size.saturating_sub(idx.data_start_offset)
+                                                / idx.total_rows.max(1))
+                                            .max(24);
+                                            rel_bytes / avg
+                                        };
+                                        chunk_hits.push(BigSearchHit {
+                                            file_idx: f_idx,
+                                            row_number: row_num,
+                                            byte_offset: abs_byte,
+                                            cells,
+                                        });
+                                    } else {
+                                        global_hits.fetch_sub(1, Ordering::Relaxed);
+                                        file_hit_counts[f_idx].fetch_sub(1, Ordering::Relaxed);
+                                        break;
+                                    }
+                                }
+                            }
+                            pos = (line_end + 1).min(scan_slice.len());
+                        }
                     }
 
                     let consumed = if paused_at.is_some() {
@@ -2420,9 +3393,10 @@ pub fn search_big_files(
         live.hits.clear();
     }
 
+    let opened = open_big_files_batch(paths, cache_dir);
     let mut indexes = Vec::with_capacity(paths.len());
-    for p in paths {
-        indexes.push(open_big_file(p, cache_dir)?);
+    for (_, res) in opened {
+        indexes.push(res?);
     }
 
     let branches_per_file: Vec<Vec<Vec<SearchAtom>>> = indexes
@@ -2585,8 +3559,11 @@ pub fn search_big_files(
 mod tests {
     use super::*;
 
+    static TEST_SEARCH_MUTEX: Mutex<()> = Mutex::new(());
+
     #[test]
     fn test_big_csv_open_index_read_and_search() {
+        let _guard = TEST_SEARCH_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join("docsift_bigdata_test");
         let _ = fs::create_dir_all(&dir);
         let csv_path = dir.join("test_bank.csv");
@@ -2664,6 +3641,7 @@ mod tests {
 
     #[test]
     fn test_multifile_fairness_unlimited_and_bloom_skip() {
+        let _guard = TEST_SEARCH_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join("docsift_bigdata_multi_test");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -2731,6 +3709,71 @@ mod tests {
         assert_eq!(rows_grown[0].1[1], "سارا محمدی جدید طولانی تر");
         assert_eq!(rows_grown[0].1[2], "تهران, مرکز");
         assert_eq!(rows_grown[1].0, 15001);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_v080_batch_open_build_all_and_swar_jump() {
+        let _guard = TEST_SEARCH_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join("docsift_v080_batch_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Test exact SWAR newline counter including consecutive `\n` edge case!
+        let nl_sample = b"a\n\nb\n12345678\n\n\nend";
+        assert_eq!(count_newlines_swar(nl_sample), 6);
+        assert_eq!(find_byte_swar(nl_sample, b'\n'), Some(1));
+        assert_eq!(rfind_byte_swar(nl_sample, b'\n'), Some(15));
+
+        let mut paths = Vec::new();
+        for f in 0..2 {
+            let fp = dir.join(format!("batch_{f}.csv"));
+            let mut body = String::from("ID,NAME,PHONE,NOTE\n");
+            for r in 0..12000 {
+                if r == 5000 + f {
+                    body.push_str(&format!("{r},کاوه نادری,091299988{f:02},special_target_{f}\n"));
+                } else if r == 7000 && f == 1 {
+                    // Arabic Yeh/Kaf variant + Persian digits edge case!
+                    body.push_str("7000,علي كريمي,۰۹۱۲۸۸۸۷۷۶۶,persian_digit_edge\n");
+                } else {
+                    body.push_str(&format!("{r},کاربر عادی {r},09130000000,filler_text_here\n"));
+                }
+            }
+            fs::write(&fp, body.as_bytes()).unwrap();
+            paths.push(fp.to_string_lossy().into_owned());
+        }
+        let c_str = dir.to_string_lossy().into_owned();
+
+        // 1) Parallel batch open BEFORE indexing
+        let opened = open_big_files_batch(&paths, &c_str);
+        assert_eq!(opened.len(), 2);
+        for (_, r) in &opened {
+            let idx = r.as_ref().unwrap();
+            assert!(!idx.fully_indexed);
+        }
+
+        // 2) Cold SWAR Whole-Chunk Jump search (no Bloom yet!) including Persian digits & Yeh/Kaf normalization
+        let (cold_persian, _) = search_big_files(&paths, &c_str, "کاوه نادری", "", false, false, false, 100).unwrap();
+        assert_eq!(cold_persian.len(), 2);
+        let (cold_yeh_kaf_digits, _) = search_big_files(&paths, &c_str, "علی کریمی 09128887766", "", false, false, false, 100).unwrap();
+        assert_eq!(cold_yeh_kaf_digits.len(), 1);
+        assert_eq!(cold_yeh_kaf_digits[0].file_idx, 1);
+
+        // 3) Parallel build_all_indexes + exact DIDX02 row numbers via zero-IO chunk accumulation
+        let built = build_all_indexes(&paths, &c_str, true).unwrap();
+        assert_eq!(built.len(), 2);
+        assert!(built.iter().all(|i| i.fully_indexed && i.has_bloom && i.total_rows == 12000));
+
+        let (bloom_hits, _) = search_big_files(&paths, &c_str, "کاوه نادری", "", false, false, false, 100).unwrap();
+        assert_eq!(bloom_hits.len(), 2);
+        assert_eq!(bloom_hits[0].row_number, 5000);
+        assert_eq!(bloom_hits[1].row_number, 5001);
+
+        // 4) Reload cached DIDX02 checkpoints cleanly
+        let reopened = open_big_files_batch(&paths, &c_str);
+        assert!(reopened[0].1.as_ref().unwrap().has_bloom);
+        assert_eq!(reopened[0].1.as_ref().unwrap().total_rows, 12000);
 
         let _ = fs::remove_dir_all(&dir);
     }

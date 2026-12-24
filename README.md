@@ -4,6 +4,17 @@ Fast, modern, offline full-text document search powered by a **native Rust accel
 
 Point it at your folders and search in milliseconds. Docsift indexes `.pdf`, `.docx`, `.pptx`, `.xlsx`, `.odt`, `.epub`, `.md`, `.txt`, code files (`.py`, `.js`, `.ts`, `.html`, `.css`, `.sql`, etc.), and structured data (`.json`, `.yaml`, `.toml`, `.csv`, `.tsv`). Nothing leaves your machine — 100% offline, zero cloud, zero telemetry.
 
+## What's New in v0.8.0 — Lock-Free Multi-Core Indexer, SWAR Whole-Chunk Jump & Zero-IO Search Engine
+
+- **3x Faster Lock-Free Parallel Indexing (`bloom.rs` + `bigdata.rs`)**:
+  - Added **compile-time Persian UTF-8 LUT** (`PERSIAN_U06XX_LUT`) and **multi-core lock-free parallel segment hashing** (`build_all_indexes` + `build_index_parallel_fast`) with zero-allocation `hash_block_into`
+  - **2.05 GiB CSV (10.36M rows)** Bloom + Sparse build accelerated from **7.66s (287 MB/s)** to **2.54s (824 MB/s)** — **3.0x faster**!
+- **Instant Parallel Loading & Zero-Freeze UI (`docsift_big_open_batch` / `docsift_big_build_all`)**:
+  - Opening an entire folder of massive databases runs in parallel natively inside Rust (**1.59 ms** across **9 CSVs totaling 15.62 GiB / 168.3M rows**) on background Qt worker threads, with automatic single-batch Rust Bloom indexing (`docsift_big_build_all`)
+- **Zero-IO Row Resolution, Persistent Handles & Whole-Chunk SWAR Jump-to-Match**:
+  - Worker threads keep persistent `File` handles across chunks, accumulate exact row numbers directly via 32-byte Mycroft SWAR `\n` counting + `DIDX02` checkpoints (zero extra disk reads per hit!), and jump across 8 MB chunks directly to candidate matches via SWAR anchors (`find_subslice_icase_pos`, `find_subslice_exact_pos`, `find_2byte_exact_pos`, SWAR `has_persian_or_arabic_digits`)
+  - Across **15.62 GiB (168,296,557 rows)** simultaneously: exact phone searches finish in **50.7 ms** (99.77% blocks skipped), national IDs in **767 ms**, common Persian city queries (5,000 rows) in **1.19s**, plus bumped SQLite FTS5 `cache_size` (128 MB) and `mmap_size` (512 MB)
+
 ## What's New in v0.7.5 — 128 KB Block-Bloom v3, Direct DB Editor, Unified UI & Curated Fonts
 
 - **Much Faster Multi-GB Rust Search (`bloom.rs` v3 + SWAR + `docsearch.rs`)**:

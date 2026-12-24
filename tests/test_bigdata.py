@@ -175,6 +175,12 @@ def test_bigdata_ui_smoke(tmp_path: Path, monkeypatch):
 
     win._switch_app_mode(1)
     win.bigdata_view.add_paths([str(sample)])
+    if win.bigdata_view._open_worker is not None:
+        win.bigdata_view._open_worker.wait(5000)
+    app.processEvents()
+    if win.bigdata_view._index_worker is not None:
+        win.bigdata_view._index_worker.wait(5000)
+    app.processEvents()
     assert win.bigdata_view.browse_model.rowCount() == 2
     win.bigdata_view.jump_to_row(1)
 
@@ -209,3 +215,33 @@ def test_rust_batch_regex_and_snippet():
     c_hits = CORE.batch_count_and_snippet([("Persian", False, False)], True, 40, [(1, docs[0][2])])
     assert len(c_hits) == 1
     assert c_hits[0][1] == 1
+
+
+def test_v080_batch_open_and_build_all(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("DOCSIFT_HOME", str(tmp_path / "home"))
+    from docsift.bigdata import build_all_indexes, open_big_files_batch
+
+    files = []
+    for idx in range(2):
+        p = tmp_path / f"v080_{idx}.csv"
+        lines = ["ID,NAME,PHONE"] + [f"{r},کاربر_{r},0912000{idx}{r:04d}" for r in range(5000)]
+        lines[2500 + 1] = f"2500,نازنین فرهادی_{idx},091277788{idx:02d}"
+        p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        files.append(str(p))
+
+    metas, errs = open_big_files_batch(files)
+    assert errs == []
+    assert len(metas) == 2
+
+    # Unindexed SWAR jump search before Bloom build
+    cold = search_big_files(files, "نازنین فرهادی_1", max_results=50)
+    assert len(cold.hits) == 1
+
+    # Single-batch Rust parallel Bloom + Sparse builder
+    built = build_all_indexes(files, build_bloom=True)
+    assert len(built) == 2
+    assert all(m.fully_indexed and m.has_bloom and m.total_rows == 5000 for m in built)
+
+    warm = search_big_files(files, "09127778801", max_results=50)
+    assert len(warm.hits) == 1
+    assert warm.hits[0].row_number == 2500
