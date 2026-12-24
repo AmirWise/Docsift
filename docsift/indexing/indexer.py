@@ -59,17 +59,10 @@ class Indexer:
                 summary.cancelled = True
                 return summary
 
-            # 2. diff against the index
+            # 2. diff against the index in Rust
             known = db.file_signatures()
-            pending: list[FileEntry] = []
-            seen: set[str] = set()
-            for entry in found:
-                key = str(entry.path)
-                seen.add(key)
-                sig = known.get(key)
-                if sig is None or sig.mtime != entry.mtime or sig.size != entry.size:
-                    pending.append(entry)
-            stale_ids = [sig.id for path, sig in known.items() if path not in seen]
+            pending_indices, stale_ids = CORE.diff_signatures(found, known)
+            pending = [found[idx] for idx in pending_indices]
 
             # 3. parse + write
             total = len(pending)

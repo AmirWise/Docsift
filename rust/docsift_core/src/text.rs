@@ -554,6 +554,32 @@ pub fn count_and_snippet_flexible(
     (spans.len(), out)
 }
 
+/// Generate spaced/ZWNJ compound variants for a normalized Persian word.
+pub fn expand_persian_variants_rs(word: &str) -> Vec<String> {
+    let chars: Vec<char> = word.chars().collect();
+    if chars.len() < 4 || !chars.iter().any(|&c| ('\u{0600}'..='\u{06FF}').contains(&c)) {
+        return Vec::new();
+    }
+    let mut variants = Vec::new();
+    for suffix in ["هایی", "هایم", "هایت", "هایش", "های", "ها"] {
+        if let Some(stem) = word.strip_suffix(suffix) {
+            if stem.chars().count() >= 2 {
+                variants.push(format!("{stem} {suffix}"));
+                break;
+            }
+        }
+    }
+    for prefix in ["نمی", "می"] {
+        if let Some(rest) = word.strip_prefix(prefix) {
+            if rest.chars().count() >= 3 {
+                variants.push(format!("{prefix} {rest}"));
+                break;
+            }
+        }
+    }
+    variants
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

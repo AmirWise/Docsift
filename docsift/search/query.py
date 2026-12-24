@@ -1,22 +1,4 @@
-"""Turn what the user typed into an FTS5 MATCH expression and extract directives.
-
-Supported syntax:
-    word             prefix match  ->  "word"*  (or exact "word" in whole-word mode)
-    "some phrase"    exact phrase  ->  "some phrase"
-    -word            exclude       ->  ... NOT "word"
-    a OR b           either
-    NEAR(a b, 5)     proximity within 5 tokens
-    name:foo         search only filename
-    title:bar        search only title
-    body:baz         search only document body
-    ext:pdf,docx     filter by file extension
-    folder:name      filter by folder
-    size:>1mb        minimum file size (supports b, kb, mb, gb)
-    size:<500kb      maximum file size
-    modified:today   past 24h / week / month / year
-    after:2026-01-01 modified on or after YYYY-MM-DD
-    before:2026-12-31 modified on or before YYYY-MM-DD
-"""
+"""Query parsing and FTS5 MATCH expression building delegated to Rust `docsift_core`."""
 from __future__ import annotations
 
 import re
@@ -24,17 +6,14 @@ import time
 from dataclasses import dataclass
 from datetime import datetime
 
-from .normalizer import expand_persian_variants, normalize_text, to_flexible_regex
+from .._native import CORE
+from ..normalizer import expand_persian_variants, to_flexible_regex
 
-_TOKEN = re.compile(r'NEAR\(([^)]+)\)|"([^"]*)"|(\S+)', re.IGNORECASE)
-_WORD = re.compile(r"[^\W_]+", re.UNICODE)
 _DIRECTIVE = re.compile(
     r"\b(ext|extension|type|folder|path|size|modified|after|before):(\S+)",
     re.IGNORECASE,
 )
-_FIELD = re.compile(r"^(name|title|body):(.*)$", re.IGNORECASE)
 _SIZE_VAL = re.compile(r"^([<>]=?)(\d+(?:\.\d+)?)(b|kb|mb|gb)?$", re.IGNORECASE)
-
 _UNIT_MULT = {"b": 1, "kb": 1024, "mb": 1024 ** 2, "gb": 1024 ** 3, None: 1}
 _MOD_WINDOWS = {"today": 86400, "24h": 86400, "week": 7 * 86400, "month": 30 * 86400, "year": 365 * 86400}
 
@@ -46,7 +25,7 @@ class Term:
     negated: bool = False
     is_or: bool = False
     column: str | None = None
-    near_dist: int | None = None  # when set, `text` holds space-separated tokens for FTS5 NEAR()
+    near_dist: int | None = None
     raw_text: str = ""
 
     @property
@@ -64,11 +43,6 @@ class QueryDirectives:
     modified_before: float | None = None
 
 
-def _normalise(raw: str, keep_case: bool = False) -> str:
-    norm = normalize_text(raw if keep_case else raw.lower())
-    return " ".join(_WORD.findall(norm))
-
-
 def _parse_date_ts(val: str, end_of_day: bool = False) -> float | None:
     for fmt in ("%Y-%m-%d", "%Y/%m/%d"):
         try:
@@ -82,7 +56,6 @@ def _parse_date_ts(val: str, end_of_day: bool = False) -> float | None:
 
 
 def extract_all_directives(query: str) -> tuple[str, QueryDirectives]:
-    """Extract all search directives (`ext:`, `folder:`, `size:`, `modified:`, `after:`, `before:`)."""
     exts: set[str] = set()
     folder: str | None = None
     min_size: int | None = None
@@ -139,97 +112,27 @@ def extract_all_directives(query: str) -> tuple[str, QueryDirectives]:
 
 
 def extract_directives(query: str) -> tuple[str, set[str] | None, str | None]:
-    """Backwards-compatible wrapper returning `(cleaned_query, extensions_set, folder_root)`."""
     cleaned, d = extract_all_directives(query)
     return cleaned, d.extensions, d.folder
 
 
 def parse_query(raw: str) -> list[Term]:
-    terms: list[Term] = []
-    for m in _TOKEN.finditer(raw.strip()):
-        near_body, phrase, bare = m.group(1), m.group(2), m.group(3)
-        if near_body is not None:
-            # NEAR(word1 word2, 5) or NEAR(word1 word2)
-            parts = [p.strip() for p in near_body.split(",", 1)]
-            words = _normalise(parts[0])
-            dist = 10
-            if len(parts) == 2 and parts[1].isdigit():
-                dist = max(1, min(100, int(parts[1])))
-            if words and " " in words:
-                terms.append(Term(words, near_dist=dist))
-            elif words:
-                terms.append(Term(words))
-            continue
-
-        if phrase is not None:
-            text = _normalise(phrase)
-            if text:
-                terms.append(Term(text, phrase=True, raw_text=_normalise(phrase, keep_case=True)))
-            continue
-
-        if bare == "OR":
-            if terms and not terms[-1].is_or:
-                terms.append(Term("", is_or=True))
-            continue
-
-        negated = bare.startswith("-") and len(bare) > 1
-        if negated:
-            bare = bare[1:]
-
-        column: str | None = None
-        field_match = _FIELD.match(bare)
-        if field_match:
-            column = field_match.group(1).lower()
-            bare = field_match.group(2)
-
-        bare = bare.strip('"')  # unbalanced quote while typing
-        text = _normalise(bare)
-        if text:
-            terms.append(Term(text, negated=negated, column=column, raw_text=_normalise(bare, keep_case=True)))
-
-    while terms and terms[-1].is_or:
-        terms.pop()
-    return terms
+    return [
+        Term(
+            text=text,
+            raw_text=raw_text,
+            phrase=phrase,
+            negated=negated,
+            is_or=is_or,
+            column=col or None,
+            near_dist=None if nd < 0 else nd,
+        )
+        for text, raw_text, phrase, negated, is_or, col, nd in CORE.parse_query(raw)
+    ]
 
 
 def has_positive_terms(terms: list[Term]) -> bool:
     return any(not t.negated and not t.is_or for t in terms)
-
-
-def _quote(text: str) -> str:
-    return '"' + text.replace('"', '""') + '"'
-
-
-def _positive_expr(
-    term: Term,
-    expansions: dict[str, list[str]] | None,
-    whole_word: bool = False,
-    persian_expand: bool = False,
-) -> str:
-    col = f"{term.column}:" if term.column else ""
-    if term.near_dist is not None:
-        toks = " ".join(_quote(w) for w in term.text.split())
-        expr = f"NEAR({toks}, {term.near_dist})"
-        return f"{col}{expr}" if col else expr
-    if term.phrase:
-        return f"{col}{_quote(term.text)}"
-    base = f"{col}{_quote(term.text)}"
-    if not whole_word and len(term.text) >= 2:
-        base += "*"
-
-    extra_exprs: list[str] = []
-    if persian_expand and term.single_word:
-        for variant in expand_persian_variants(term.text):
-            extra_exprs.append(f"{col}{_quote(variant)}")
-
-    alts = expansions.get(term.text) if expansions else None
-    if alts:
-        for a in alts:
-            extra_exprs.append(f"{col}{_quote(a)}")
-
-    if extra_exprs:
-        return "(" + " OR ".join([base] + extra_exprs) + ")"
-    return base
 
 
 def build_match(
@@ -238,29 +141,7 @@ def build_match(
     whole_word: bool = False,
     persian_expand: bool = False,
 ) -> str:
-    positive: list[str] = []
-    negative: list[str] = []
-    pending_or = False
-
-    for term in terms:
-        if term.is_or:
-            pending_or = True
-            continue
-        if term.negated:
-            col = f"{term.column}:" if term.column else ""
-            negative.append(f"{col}{_quote(term.text)}")
-            continue
-        if positive:
-            positive.append("OR" if pending_or else "AND")
-        positive.append(_positive_expr(term, expansions, whole_word=whole_word, persian_expand=persian_expand))
-        pending_or = False
-
-    if not positive:
-        return ""
-    match = " ".join(positive)
-    if negative:
-        match = f"({match}) NOT " + " NOT ".join(negative)
-    return match
+    return CORE.build_match(terms, expansions, whole_word=whole_word, persian_expand=persian_expand)
 
 
 def highlight_patterns(
@@ -269,7 +150,6 @@ def highlight_patterns(
     whole_word: bool = False,
     case_sensitive: bool = False,
 ) -> list[str]:
-    """Regex sources for highlighting hits (used as fallback or for regex mode)."""
     patterns: list[str] = []
     for term in terms:
         if term.negated or term.is_or:
@@ -297,7 +177,6 @@ def highlight_term_specs(
     whole_word: bool = False,
     case_sensitive: bool = False,
 ) -> list[tuple[str, bool, bool]]:
-    """Structured `(text, is_phrase, whole_word)` tuples for fast Rust span matching."""
     specs: list[tuple[str, bool, bool]] = []
     for term in terms:
         if term.negated or term.is_or:

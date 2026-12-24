@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 import time
 from datetime import datetime
 from pathlib import Path
@@ -11,35 +10,17 @@ from .i18n import tr
 
 T = TypeVar("T")
 
-_HSPACE = re.compile(r"[ \t\f\v\u00A0]+")
-_BLANK_LINES = re.compile(r"\n[ \t]*\n(?:[ \t]*\n)+")
-
 
 def clean_text(text: str) -> str:
-    """Normalise whitespace but keep paragraph breaks, which make snippets nicer."""
-    if not text:
-        return ""
-    if CORE is not None:
-        return CORE.clean_text(text)
-    text = text.replace("\x00", "").replace("\r\n", "\n").replace("\r", "\n")
-    text = _HSPACE.sub(" ", text)
-    text = _BLANK_LINES.sub("\n\n", text)
-    return text.strip()
+    return CORE.clean_text(text) if text else ""
 
 
 def word_count(text: str) -> int:
-    if not text:
-        return 0
-    if CORE is not None:
-        return CORE.word_count(text)
-    return len(text.split())
+    return CORE.word_count(text) if text else 0
 
 
 def content_hash(data: bytes) -> str:
-    if CORE is not None:
-        return CORE.content_hash(data)
-    import hashlib
-    return hashlib.blake2b(data, digest_size=16).hexdigest()
+    return CORE.content_hash(data)
 
 
 def human_size(num: float) -> str:
@@ -88,7 +69,6 @@ def chunked(items: Sequence[T], size: int) -> Iterator[Sequence[T]]:
 
 
 def prune_nested(paths: Iterable[Path]) -> list[Path]:
-    """Drop any folder that sits inside another folder in the list."""
     ordered = sorted({p.resolve() for p in paths}, key=lambda p: len(p.parts))
     kept: list[Path] = []
     for p in ordered:

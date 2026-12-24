@@ -1,8 +1,10 @@
 mod parsers;
+mod query;
 mod scanner;
+mod similarity;
 mod text;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::slice;
 use std::sync::{OnceLock, RwLock};
@@ -421,6 +423,189 @@ pub unsafe extern "C" fn docsift_term_freq(
     for (w, c) in vec {
         write_str(&mut out, &w);
         write_u32(&mut out, c);
+    }
+    RustBuf::from_vec(out)
+}
+
+/// Parse user query into packed `QueryTerm` items.
+/// Output packed: u32 count, [str text, str raw_text, u8 phrase, u8 negated, u8 is_or, str column, i32 near_dist]
+#[no_mangle]
+pub unsafe extern "C" fn docsift_parse_query(ptr: *const u8, len: usize) -> RustBuf {
+    let raw = read_str(ptr, len);
+    let terms = query::parse_query_rs(raw);
+    let mut out = Vec::with_capacity(terms.len() * 32 + 4);
+    write_u32(&mut out, terms.len() as u32);
+    for t in terms {
+        write_str(&mut out, &t.text);
+        write_str(&mut out, &t.raw_text);
+        out.push(u8::from(t.phrase));
+        out.push(u8::from(t.negated));
+        out.push(u8::from(t.is_or));
+        write_str(&mut out, &t.column);
+        out.extend_from_slice(&t.near_dist.to_le_bytes());
+    }
+    RustBuf::from_vec(out)
+}
+
+/// Build an FTS5 MATCH string directly in Rust.
+/// Input packed: u32 n_terms, [str text, str raw_text, u8 phrase, u8 negated, u8 is_or, str column, i32 near_dist],
+///               u32 n_exp, [str key, u32 n_alts, [str alt]], u8 whole_word, u8 persian_expand
+#[no_mangle]
+pub unsafe extern "C" fn docsift_build_match(ptr: *const u8, len: usize) -> RustBuf {
+    let buf = if ptr.is_null() || len == 0 { &[] } else { slice::from_raw_parts(ptr, len) };
+    let mut off = 0usize;
+    let n_terms = read_packed_u32(buf, &mut off).unwrap_or(0) as usize;
+    let mut terms = Vec::with_capacity(n_terms);
+    for _ in 0..n_terms {
+        let Some(text) = read_packed_str(buf, &mut off) else { break };
+        let Some(raw_text) = read_packed_str(buf, &mut off) else { break };
+        if off + 3 > buf.len() { break; }
+        let phrase = buf[off] != 0;
+        let negated = buf[off + 1] != 0;
+        let is_or = buf[off + 2] != 0;
+        off += 3;
+        let Some(column) = read_packed_str(buf, &mut off) else { break };
+        if off + 4 > buf.len() { break; }
+        let near_dist = i32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
+        off += 4;
+        terms.push(query::QueryTerm {
+            text: text.to_string(),
+            raw_text: raw_text.to_string(),
+            phrase,
+            negated,
+            is_or,
+            column: column.to_string(),
+            near_dist,
+        });
+    }
+
+    let n_exp = read_packed_u32(buf, &mut off).unwrap_or(0) as usize;
+    let mut exps = Vec::with_capacity(n_exp);
+    for _ in 0..n_exp {
+        let Some(k) = read_packed_str(buf, &mut off) else { break };
+        let n_alts = read_packed_u32(buf, &mut off).unwrap_or(0) as usize;
+        let mut alts = Vec::with_capacity(n_alts);
+        for _ in 0..n_alts {
+            if let Some(a) = read_packed_str(buf, &mut off) {
+                alts.push(a.to_string());
+            }
+        }
+        exps.push((k.to_string(), alts));
+    }
+
+    let whole_word = buf.get(off).copied().unwrap_or(0) != 0;
+    let persian_expand = buf.get(off + 1).copied().unwrap_or(0) != 0;
+    let expr = query::build_match_rs(&terms, &exps, whole_word, persian_expand);
+    RustBuf::from_string(expr)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn docsift_to_flexible_regex(
+    ptr: *const u8,
+    len: usize,
+    is_phrase: u8,
+    whole_word: u8,
+) -> RustBuf {
+    let s = read_str(ptr, len);
+    RustBuf::from_string(query::to_flexible_regex_rs(s, is_phrase != 0, whole_word != 0))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn docsift_expand_persian(ptr: *const u8, len: usize) -> RustBuf {
+    let s = read_str(ptr, len);
+    let vars = text::expand_persian_variants_rs(s);
+    let mut out = Vec::with_capacity(64);
+    write_u32(&mut out, vars.len() as u32);
+    for v in vars {
+        write_str(&mut out, &v);
+    }
+    RustBuf::from_vec(out)
+}
+
+/// Extract TF-IDF key terms in Rust given text + stopwords + doc_counts.
+/// Input packed: str text, u32 n_sw, [str], u32 n_dc, [str term, i64 df], i64 total_docs, u32 count
+#[no_mangle]
+pub unsafe extern "C" fn docsift_extract_key_terms(ptr: *const u8, len: usize) -> RustBuf {
+    let buf = if ptr.is_null() || len == 0 { &[] } else { slice::from_raw_parts(ptr, len) };
+    let mut off = 0usize;
+    let text_str = read_packed_str(buf, &mut off).unwrap_or("");
+    let n_sw = read_packed_u32(buf, &mut off).unwrap_or(0) as usize;
+    let mut sw = HashSet::with_capacity(n_sw);
+    for _ in 0..n_sw {
+        if let Some(s) = read_packed_str(buf, &mut off) {
+            sw.insert(s);
+        }
+    }
+    let n_dc = read_packed_u32(buf, &mut off).unwrap_or(0) as usize;
+    let mut dc: HashMap<&str, i64> = HashMap::with_capacity(n_dc);
+    for _ in 0..n_dc {
+        let Some(k) = read_packed_str(buf, &mut off) else { break };
+        let Some(v) = read_packed_i64(buf, &mut off) else { break };
+        dc.insert(k, v);
+    }
+    let total_docs = read_packed_i64(buf, &mut off).unwrap_or(1);
+    let count = read_packed_u32(buf, &mut off).unwrap_or(12) as usize;
+
+    let res = similarity::extract_key_terms_rs(text_str, &sw, &dc, total_docs, count);
+    let mut out = Vec::with_capacity(res.len() * 16 + 4);
+    write_u32(&mut out, res.len() as u32);
+    for w in res {
+        write_str(&mut out, &w);
+    }
+    RustBuf::from_vec(out)
+}
+
+/// Fast index diffing in Rust.
+/// Input packed: u32 n_found, [str path, u64 size, f64 mtime], u32 n_known, [str path, i64 id, f64 mtime, u64 size]
+/// Output packed: u32 n_pending, [u32 found_idx], u32 n_stale, [i64 doc_id]
+#[no_mangle]
+pub unsafe extern "C" fn docsift_diff_signatures(ptr: *const u8, len: usize) -> RustBuf {
+    let buf = if ptr.is_null() || len == 0 { &[] } else { slice::from_raw_parts(ptr, len) };
+    let mut off = 0usize;
+    let n_found = read_packed_u32(buf, &mut off).unwrap_or(0) as usize;
+    let mut found = Vec::with_capacity(n_found);
+    for _ in 0..n_found {
+        let Some(p) = read_packed_str(buf, &mut off) else { break };
+        if off + 16 > buf.len() { break; }
+        let size = u64::from_le_bytes([
+            buf[off], buf[off + 1], buf[off + 2], buf[off + 3],
+            buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7],
+        ]);
+        let mtime = f64::from_le_bytes([
+            buf[off + 8], buf[off + 9], buf[off + 10], buf[off + 11],
+            buf[off + 12], buf[off + 13], buf[off + 14], buf[off + 15],
+        ]);
+        off += 16;
+        found.push((p, size, mtime));
+    }
+
+    let n_known = read_packed_u32(buf, &mut off).unwrap_or(0) as usize;
+    let mut known = Vec::with_capacity(n_known);
+    for _ in 0..n_known {
+        let Some(p) = read_packed_str(buf, &mut off) else { break };
+        let Some(id) = read_packed_i64(buf, &mut off) else { break };
+        if off + 16 > buf.len() { break; }
+        let mtime = f64::from_le_bytes([
+            buf[off], buf[off + 1], buf[off + 2], buf[off + 3],
+            buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7],
+        ]);
+        let size = u64::from_le_bytes([
+            buf[off + 8], buf[off + 9], buf[off + 10], buf[off + 11],
+            buf[off + 12], buf[off + 13], buf[off + 14], buf[off + 15],
+        ]);
+        off += 16;
+        known.push((p, id, mtime, size));
+    }
+
+    let (pending, stale) = similarity::diff_signatures_rs(&found, &known);
+    let mut out = Vec::with_capacity(8 + pending.len() * 4 + stale.len() * 8);
+    write_u32(&mut out, pending.len() as u32);
+    for idx in pending {
+        write_u32(&mut out, idx as u32);
+    }
+    write_u32(&mut out, stale.len() as u32);
+    for id in stale {
+        out.extend_from_slice(&id.to_le_bytes());
     }
     RustBuf::from_vec(out)
 }

@@ -1,0 +1,3 @@
+*.rs linguist-detectable=true
+*.py linguist-detectable=true
+index.html linguist-documentation

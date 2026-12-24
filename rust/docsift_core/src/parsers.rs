@@ -357,6 +357,109 @@ fn extract_json_title(raw: &str) -> String {
     String::new()
 }
 
+fn strip_rtf_to_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() / 2);
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    let mut skip_group_depth: Option<usize> = None;
+    let mut depth = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b'{' => {
+                depth += 1;
+                if skip_group_depth.is_none() {
+                    let rem = &raw[i + 1..];
+                    for kw in ["\\fonttbl", "\\colortbl", "\\stylesheet", "\\info", "\\pict", "\\object", "\\*\\"] {
+                        if rem.starts_with(kw) {
+                            skip_group_depth = Some(depth);
+                            break;
+                        }
+                    }
+                }
+                i += 1;
+            }
+            b'}' => {
+                if skip_group_depth == Some(depth) {
+                    skip_group_depth = None;
+                }
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b'\\' => {
+                if i + 1 >= bytes.len() {
+                    break;
+                }
+                let next = bytes[i + 1];
+                if next == b'\''
+                    && i + 3 < bytes.len()
+                    && bytes[i + 2].is_ascii_hexdigit()
+                    && bytes[i + 3].is_ascii_hexdigit()
+                {
+                    if skip_group_depth.is_none() {
+                        if let Ok(byte_val) = u8::from_str_radix(&raw[i + 2..i + 4], 16) {
+                            out.push(byte_val as char);
+                        }
+                    }
+                    i += 4;
+                    continue;
+                }
+                if matches!(next, b'\\' | b'{' | b'}') {
+                    if skip_group_depth.is_none() {
+                        out.push(next as char);
+                    }
+                    i += 2;
+                    continue;
+                }
+                // Parse control word
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+                    j += 1;
+                }
+                let kw = &raw[i + 1..j];
+                if j < bytes.len() && (bytes[j] == b'-' || bytes[j].is_ascii_digit()) {
+                    j += 1;
+                    while j < bytes.len() && bytes[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                }
+                if j < bytes.len() && bytes[j] == b' ' {
+                    j += 1;
+                }
+                if skip_group_depth.is_none() {
+                    if kw == "par" || kw == "line" {
+                        out.push('\n');
+                    } else if kw == "tab" {
+                        out.push(' ');
+                    } else if kw == "u" {
+                        // Unicode escape \uN
+                        let num_str: String = raw[i + 2..j].chars().take_while(|c| *c == '-' || c.is_ascii_digit()).collect();
+                        if let Ok(code) = num_str.parse::<i32>() {
+                            let u = if code < 0 { (code + 65536) as u32 } else { code as u32 };
+                            if let Some(ch) = char::from_u32(u) {
+                                out.push(ch);
+                            }
+                        }
+                    }
+                }
+                i = j;
+            }
+            b'\r' | b'\n' => {
+                i += 1;
+            }
+            _ => {
+                let ch = raw[i..].chars().next().unwrap();
+                if skip_group_depth.is_none() {
+                    out.push(ch);
+                }
+                i += ch.len_utf8();
+            }
+        }
+    }
+    clean_text(&out)
+}
+
 pub fn parse_text_file(path: &Path, max_chars: usize) -> Result<ParsedDoc, String> {
     let ext = path
         .extension()
@@ -379,6 +482,11 @@ pub fn parse_text_file(path: &Path, max_chars: usize) -> Result<ParsedDoc, Strin
             let t = truncate_chars(clean_text(&raw), max_chars);
             let title = guess_title(&t, 90);
             (t, title)
+        }
+        ".rtf" => {
+            let t = truncate_chars(strip_rtf_to_text(&raw), max_chars);
+            let title = guess_title(&t, 90);
+            (t, if title.is_empty() { stem } else { title })
         }
         ".md" | ".markdown" => parse_markdown_str(&raw, max_chars),
         ".html" | ".htm" => {

@@ -3,36 +3,36 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Docsift — offline document search</title>
+<title>Docsift — Rust-Accelerated Offline Document Search</title>
 <script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4"></script>
 <style>
   :root { color-scheme: dark; }
   body { font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Inter, sans-serif; }
   .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-  .card { background: #171a20; border: 1px solid #2a2f39; border-radius: 14px; }
-  .light .card { background: #ffffff; border-color: #dfe2e8; }
-  .light { background: #f3f4f7; color: #1c1f26; }
-  .light .muted { color: #6b7280; }
-  .muted { color: #8a92a3; }
-  .hl { background: #5a4a12; color: #ffe08a; border-radius: 3px; padding: 0 2px; font-weight: 600; }
-  .light .hl { background: #fff0a8; color: #4a3a00; }
-  .light .surface { background: #f0f2f6; border-color: #dfe2e8; }
-  .surface { background: #1e222a; border: 1px solid #2a2f39; }
-  .light .pill { background: #f0f2f6; color: #6b7280; border-color: #dfe2e8; }
-  .pill { background: #1e222a; color: #8a92a3; border: 1px solid #2a2f39; border-radius: 9px; padding: 2px 8px; font-size: 12px; }
-  .light pre { background: #f0f2f6 !important; color: #1c1f26 !important; border-color: #dfe2e8 !important; }
-  .light .chip-on { background: #e3ebfd; border-color: #2f6be6; color: #1d4fb8; }
-  .chip-on { background: #1f2c47; border-color: #5b8def; color: #9cbcff; }
-  .light .sel { background: #e3ebfd; border-color: #2f6be6; }
-  .sel { background: #1f2c47; border-color: #5b8def; }
+  .card { background: #121722; border: 1px solid #252e42; border-radius: 14px; }
+  .light .card { background: #ffffff; border-color: #dce2ec; }
+  .light { background: #f4f6fa; color: #0f172a; }
+  .light .muted { color: #64748b; }
+  .muted { color: #8b9ab2; }
+  .hl { background: #713f12; color: #fef08a; border-radius: 3px; padding: 0 2px; font-weight: 600; }
+  .light .hl { background: #fef08a; color: #713f12; }
+  .light .surface { background: #eef2f7; border-color: #dce2ec; }
+  .surface { background: #19202e; border: 1px solid #252e42; }
+  .light .pill { background: #eef2f7; color: #64748b; border-color: #dce2ec; }
+  .pill { background: #19202e; color: #8b9ab2; border: 1px solid #252e42; border-radius: 9px; padding: 2px 8px; font-size: 12px; }
+  .light pre { background: #eef2f7 !important; color: #0f172a !important; border-color: #dce2ec !important; }
+  .light .chip-on { background: #e7f0fe; border-color: #2563eb; color: #1e40af; }
+  .chip-on { background: #172542; border-color: #3b82f6; color: #93c5fd; }
+  .light .sel { background: #e7f0fe; border-color: #2563eb; }
+  .sel { background: #172542; border-color: #3b82f6; }
 </style>
 </head>
-<body id="page" class="bg-[#101216] text-[#e7e9ee] min-h-screen antialiased">
+<body id="page" class="bg-[#0b0e14] text-[#f1f5f9] min-h-screen antialiased">
 
 <header class="max-w-6xl mx-auto px-6 pt-10 pb-6 flex items-center justify-between">
   <div class="flex items-baseline gap-3">
     <span class="text-2xl font-bold tracking-tight">Docsift</span>
-    <span class="muted text-sm">offline document search</span>
+    <span class="muted text-sm">Rust + SQLite FTS5 offline document search</span>
   </div>
   <div class="flex items-center gap-2">
     <a href="#quickstart" class="px-4 py-2 rounded-lg surface text-sm hover:opacity-80">Quick start</a>
@@ -46,16 +46,15 @@
   <section class="grid md:grid-cols-5 gap-8 items-center">
     <div class="md:col-span-2 space-y-4">
       <h1 class="text-4xl font-bold leading-tight">Search every note, paper and spec on your disk. Nothing leaves it.</h1>
-      <p class="muted">A small PySide6 desktop app that indexes <span class="mono">.txt</span>, <span class="mono">.md</span>, <span class="mono">.pdf</span> and <span class="mono">.docx</span> files into SQLite FTS5 and answers queries in milliseconds. No accounts, no cloud, no telemetry.</p>
+      <p class="muted">Powered by a native <span class="mono">Rust</span> engine (<span class="mono">docsift_core</span>), SQLite FTS5, and a modern PySide6 3-pane UI. First-class Persian, Arabic &amp; Latin support in ~23 MB.</p>
       <div class="flex flex-wrap gap-2 text-xs">
-        <span class="pill">Python 3.11+</span><span class="pill">PySide6</span><span class="pill">SQLite FTS5</span><span class="pill">pypdf</span><span class="pill">python-docx</span><span class="pill">MIT</span>
+        <span class="pill">Rust Core</span><span class="pill">Python 3.11+</span><span class="pill">PySide6</span><span class="pill">SQLite FTS5</span><span class="pill">pypdf</span><span class="pill">MIT</span>
       </div>
     </div>
 
-    <!-- mock of the app window -->
     <div class="md:col-span-3 card p-4 shadow-2xl">
       <div class="surface rounded-2xl px-4 py-3 text-lg flex items-center gap-3">
-        <span class="muted">⌕</span><span>"exit code" <span class="muted">-python</span></span>
+        <span class="muted">⌕</span><span>"exit code" <span class="muted">-python ext:pdf,txt</span></span>
       </div>
       <div class="flex gap-2 mt-3 text-xs">
         <span class="pill chip-on">Text</span><span class="pill">Markdown</span><span class="pill">PDF</span><span class="pill">Word</span>
@@ -63,81 +62,53 @@
       </div>
       <div class="grid grid-cols-5 gap-3 mt-3">
         <div class="col-span-3 space-y-2">
-          <div class="text-xs muted px-1">2 matches · 3 ms</div>
+          <div class="text-xs muted px-1">2 matches · 1.2 ms</div>
           <div class="rounded-xl border sel p-3">
-            <div class="flex items-center gap-2 text-sm"><span class="text-[10px] font-bold text-white px-1.5 py-0.5 rounded" style="background:#4fa88a">TXT</span><b>git-aliases.txt</b><span class="ml-auto muted text-xs">3 days ago · 1.1 KB</span></div>
+            <div class="flex items-center gap-2 text-sm"><span class="text-[10px] font-bold text-white px-1.5 py-0.5 rounded" style="background:#06b6d4">TXT</span><b>git-aliases.txt</b><span class="ml-auto muted text-xs">3 days ago · 1.1 KB</span></div>
             <div class="muted text-xs mt-1">~/notes/reference</div>
-            <div class="text-xs mt-2">… <span class="hl">Exit code</span> of git diff --quiet is 1 when there are changes; useful in scripts …</div>
+            <div class="text-xs mt-2">… <span class="hl">Exit code</span> of git diff --quiet is 1 when there are changes …</div>
           </div>
           <div class="rounded-xl border border-transparent p-3">
-            <div class="flex items-center gap-2 text-sm"><span class="text-[10px] font-bold text-white px-1.5 py-0.5 rounded" style="background:#d95f5a">PDF</span><b>posix-shell-notes.pdf</b><span class="ml-auto muted text-xs">2 weeks ago · 240 KB</span></div>
+            <div class="flex items-center gap-2 text-sm"><span class="text-[10px] font-bold text-white px-1.5 py-0.5 rounded" style="background:#ef4444">PDF</span><b>posix-shell-notes.pdf</b><span class="ml-auto muted text-xs">2 weeks ago · 240 KB</span></div>
             <div class="muted text-xs mt-1">~/papers</div>
-            <div class="text-xs mt-2">… the <span class="hl">exit code</span> of the last pipeline element is what $? reports unless pipefail …</div>
+            <div class="text-xs mt-2">… the <span class="hl">exit code</span> of the last pipeline element is what $? reports …</div>
           </div>
         </div>
         <div class="col-span-2 surface rounded-xl p-3 text-xs space-y-2">
           <div class="text-sm font-semibold">git-aliases.txt</div>
           <div class="muted">~/notes/reference/git-aliases.txt</div>
           <div class="flex flex-wrap gap-1"><span class="pill">TXT</span><span class="pill">1.1 KB</span><span class="pill">312 words</span></div>
-          <div class="flex gap-1"><span class="px-2 py-1 rounded-md text-white" style="background:#5b8def">Open</span><span class="px-2 py-1 rounded-md surface">Show in folder</span><span class="px-2 py-1 rounded-md surface">Find similar</span></div>
-          <div class="surface rounded-lg p-2 leading-relaxed">undo = reset --soft HEAD~1<br>…<br>- <span class="hl">Exit code</span> of `git diff --quiet` is 1 when there are changes.</div>
+          <div class="flex gap-1"><span class="px-2 py-1 rounded-md text-white" style="background:#3b82f6">Open</span><span class="px-2 py-1 rounded-md surface">Show in folder</span></div>
+          <div class="surface rounded-lg p-2 leading-relaxed">undo = reset --soft HEAD~1<br>…<br>- <span class="hl">Exit code</span> of `git diff --quiet` is 1.</div>
         </div>
       </div>
-      <div class="mt-3 text-xs muted flex items-center gap-3"><span>1,248 files · 312 MB · updated 5 min ago</span><span class="ml-auto">Indexing 412 / 1,300</span><span class="w-28 h-1.5 rounded surface overflow-hidden inline-block"><span class="block h-full w-1/3 rounded" style="background:#5b8def"></span></span></div>
+      <div class="mt-3 text-xs muted flex items-center gap-3"><span class="pill">⚡ Rust Core Active</span><span>1,248 files · 312 MB</span></div>
     </div>
-  </section>
-
-  <section class="grid md:grid-cols-3 gap-4">
-    <div class="card p-5"><h3 class="font-semibold mb-1">Incremental indexing</h3><p class="muted text-sm">Only new or changed files are re-read. Deleted files drop out. Runs in the background with live progress and a cancel button.</p></div>
-    <div class="card p-5"><h3 class="font-semibold mb-1">Search that understands you</h3><p class="muted text-sm">Prefix matching, exact phrases, <span class="mono">-exclusions</span>, <span class="mono">OR</span>, and a typo fallback driven by the FTS vocabulary table.</p></div>
-    <div class="card p-5"><h3 class="font-semibold mb-1">Filters &amp; related files</h3><p class="muted text-sm">File type, folder, date and size filters. “Find similar” picks a document’s distinctive words with tf-idf and searches for them.</p></div>
   </section>
 
   <section id="quickstart" class="card p-6 space-y-4">
     <h2 class="text-xl font-semibold">Quick start</h2>
-    <pre class="surface rounded-xl p-4 text-sm mono overflow-x-auto">git clone https://github.com/yourname/docsift.git && cd docsift
-python -m venv .venv && source .venv/bin/activate     # Windows: .venv\Scripts\activate
+    <pre class="surface rounded-xl p-4 text-sm mono overflow-x-auto">git clone https://github.com/AmirWise/Docsift.git && cd Docsift
+python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 python -m docsift</pre>
-    <p class="muted text-sm">Then <b>Folders…</b> → add a directory (the bundled <span class="mono">sample_data/</span> works) → <b>Save and update index</b>. Custom fonts: drop a <span class="mono">.ttf</span> into <span class="mono">fonts/</span> and restart. Tests: <span class="mono">pip install -e ".[dev]" && pytest</span>.</p>
-    <div class="grid sm:grid-cols-2 gap-3 text-sm">
-      <div class="surface rounded-xl p-4"><div class="font-semibold mb-2">Search syntax</div>
-        <table class="w-full text-xs"><tbody>
-          <tr><td class="mono py-1">sourdough</td><td class="muted">prefix match (sourdough, sourdoughs…)</td></tr>
-          <tr><td class="mono py-1">"exit code"</td><td class="muted">exact phrase</td></tr>
-          <tr><td class="mono py-1">sqlite -python</td><td class="muted">exclude a word</td></tr>
-          <tr><td class="mono py-1">invoice OR receipt</td><td class="muted">either</td></tr>
-        </tbody></table></div>
-      <div class="surface rounded-xl p-4"><div class="font-semibold mb-2">Keyboard</div>
-        <table class="w-full text-xs"><tbody>
-          <tr><td class="mono py-1">Ctrl+L</td><td class="muted">focus search</td></tr>
-          <tr><td class="mono py-1">↓ / Enter</td><td class="muted">into results / open file</td></tr>
-          <tr><td class="mono py-1">Ctrl+Shift+O</td><td class="muted">reveal in file manager</td></tr>
-          <tr><td class="mono py-1">F5 · Ctrl+Shift+T</td><td class="muted">update index · toggle theme</td></tr>
-        </tbody></table></div>
-    </div>
   </section>
 
   <section id="architecture" class="card p-6 space-y-4">
     <h2 class="text-xl font-semibold">Architecture</h2>
-    <pre class="surface rounded-xl p-4 text-sm mono overflow-x-auto">docsift/
-├── app.py          QApplication bootstrap, fonts, theme
-├── settings.py     settings.json ⇄ dataclass
-├── models.py       Document, SearchResult, SearchFilters, IndexProgress…
-├── parsers/        plaintext · markdown · pdf (pypdf) · word (python-docx)
-├── indexing/       scanner.py (os.scandir walk) · indexer.py (diff → parse pool → batch write)
-├── search/         query.py (→ FTS5 MATCH) · fuzzy.py · similarity.py · engine.py
-├── storage/        database.py — all SQL, WAL mode, one connection per thread
-└── ui/             main_window · widgets/ · theme.py (QSS) · fonts.py · workers.py</pre>
-    <div class="grid md:grid-cols-2 gap-4 text-sm">
-      <div><h3 class="font-semibold mb-1">Why SQLite FTS5</h3><p class="muted">It ships with Python, does BM25 ranking, snippets, prefix queries and a vocabulary table out of the box, and stays fast well past 100k documents. One file, no server, trivially backed up or deleted.</p></div>
-      <div><h3 class="font-semibold mb-1">Threading</h3><p class="muted">Indexing runs in a QThread with a small parse pool. Searches go to a dedicated thread with its own connection; each request carries an id so stale results from earlier keystrokes are dropped. The GUI thread only touches the DB for stats and history.</p></div>
-      <div><h3 class="font-semibold mb-1">Query building</h3><p class="muted">Every token is quoted so punctuation can never break the MATCH expression; bare words get <span class="mono">*</span>. Titles are weighted 4× in <span class="mono">bm25()</span>. If a query returns nothing, words are compared against <span class="mono">fts5vocab</span> with a bounded Levenshtein distance and the neighbours are OR’d in.</p></div>
-      <div><h3 class="font-semibold mb-1">Future ideas</h3><p class="muted">Optional OCR for scanned PDFs, more formats (.odt, .epub, .html, code), folder watching, saved searches, per-folder globs, CSV export, a CLI mode.</p></div>
-    </div>
+    <pre class="surface rounded-xl p-4 text-sm mono overflow-x-auto">rust/docsift_core/src/
+├── text.rs         Unicode presentation-form/ligature folding, Persian normalizer, Damerau-OSA fuzzy, span finder
+├── scanner.rs      Multi-threaded work-stealing directory scanner
+├── parsers.rs      Parallel batch text/code/Markdown/RTF/HTML &amp; streaming Office XML extractor
+├── query.rs        Query tokenizer, Persian compound expander, FTS5 MATCH &amp; flexible regex builder
+└── similarity.rs   TF-IDF key terms &amp; fast index signature diffing
+docsift/
+├── _native.py      Zero-overhead ctypes ABI bridge to docsift_core
+├── storage/        SQLite FTS5 + WAL + pins + saved searches + duplicate hashes
+└── ui/             3-pane Qt UI: Sidebar, SVG icons, QTextLayout cards, QPlainTextEdit preview, 4 themes</pre>
   </section>
 
-  <footer class="muted text-xs text-center pt-4">MIT licensed · built with PySide6 and SQLite</footer>
+  <footer class="muted text-xs text-center pt-4">MIT licensed · built with Rust, PySide6, and SQLite FTS5</footer>
 </main>
 
 <script>
@@ -145,8 +116,6 @@ python -m docsift</pre>
   const toggle = document.getElementById('themeToggle');
   function setTheme(light) {
     page.classList.toggle('light', light);
-    page.classList.toggle('bg-[#101216]', !light);
-    page.classList.toggle('text-[#e7e9ee]', !light);
     toggle.textContent = light ? '☾' : '☀';
     localStorage.setItem('docsift-theme', light ? 'light' : 'dark');
   }
