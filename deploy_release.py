@@ -22,7 +22,7 @@ if not token:
 repo = "AmirWise/Docsift"
 tag = "v0.8.1"
 
-body = """# Docsift v0.8.1 — Auto-Decoding Engine & Recursive Subfolder Databases
+body = r"""# Docsift v0.8.1 — Auto-Decoding Engine & Recursive Subfolder Databases
 
 [English](#english) | [فارسی](#fa)
 
