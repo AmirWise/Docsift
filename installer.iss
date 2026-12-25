@@ -1,6 +1,6 @@
 ; Script generated for Inno Setup Compiler
 #define MyAppName "Docsift"
-#define MyAppVersion "0.8.0"
+#define MyAppVersion "0.8.1"
 #define MyAppPublisher "Docsift"
 #define MyAppURL "https://github.com/AmirWise/Docsift"
 #define MyAppExeName "Docsift.exe"

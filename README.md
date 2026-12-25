@@ -4,6 +4,17 @@ Fast, modern, offline full-text document search powered by a **native Rust accel
 
 Point it at your folders and search in milliseconds. Docsift indexes `.pdf`, `.docx`, `.pptx`, `.xlsx`, `.odt`, `.epub`, `.md`, `.txt`, code files (`.py`, `.js`, `.ts`, `.html`, `.css`, `.sql`, etc.), and structured data (`.json`, `.yaml`, `.toml`, `.csv`, `.tsv`). Nothing leaves your machine — 100% offline, zero cloud, zero telemetry.
 
+## What's New in v0.8.1 — Auto-Decoding Engine & Recursive Subfolder Databases
+
+- **Automatic Decoding of Encoded / Obfuscated Databases (`bigdata.rs` + `bigdata.py`)**:
+  - **Mojibake Auto-Repair**: Fixes double-encoded UTF-8 (`ØªÙ‡Ø±Ø§Ù†` Latin1/Win-1252 and Iranian Win-1256 `طھظ‡ط±ط§ظ†`) transparently during browse, Bloom indexing, search, and export
+  - **UTF-16LE / UTF-16BE Streaming Transcoder**: Auto-detects BOM & null-byte stride and decodes Excel/SQL Server UTF-16 files to searchable UTF-8 mirrors
+  - **Escaped & Binary-to-Text Cells**: Zero-false-positive auto-decoding for `\uXXXX` / surrogate pairs / `\xXX`, UTF-8 `%D8%...` URL encoding, HTML entities (`&#1578;`, `&zwnj;`), Hex (`0xD8...`), and Base64 (`2KrZh9ix2KfZhg==`) + whole-file single-blob encoded DBs, with Bloom indexing & search on decoded Persian/English text and right-click **Save Decoded UTF-8 Copy…**
+  - Fixed trailing incomplete UTF-8 byte boundary splits in `detect_format` so large UTF-8 CSVs are never misclassified as Windows-1256
+- **Recursive Subfolder Discovery + Native Excel/SQLite/GZip Support**:
+  - Opening any parent folder now walks **all nested subdirectories** recursively (`collect_bigdata_files`) off the UI thread, preserving subfolder hierarchy labels (`Banks/DB1.csv`, `ENamad/Enamad Leads.xlsx`)
+  - Built-in zero-dependency extractors for **`.xlsx`**, **`.db` / `.sqlite` / `.sqlite3`**, and **`.gz`** compressed DBs alongside CSV/TSV/JSONL/Log/SQL
+
 ## What's New in v0.8.0 — Lock-Free Multi-Core Indexer, SWAR Whole-Chunk Jump & Zero-IO Search Engine
 
 - **3x Faster Lock-Free Parallel Indexing (`bloom.rs` + `bigdata.rs`)**:

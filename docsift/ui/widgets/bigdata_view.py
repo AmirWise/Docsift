@@ -24,8 +24,8 @@ from PySide6.QtWidgets import (
 from ...bigdata import (
     BIGDATA_EXTENSIONS, BigFileMeta, BigSearchHit, BigSearchResponse,
     big_index_progress, build_all_indexes, cancel_big_index, cancel_big_search,
-    open_big_file, open_big_files_batch, poll_big_search, read_big_rows,
-    save_big_edits, search_big_files,
+    export_decoded_file, open_big_file, open_big_files_batch, poll_big_search,
+    prepare_and_open_batch, read_big_rows, save_big_edits, search_big_files,
 )
 from ...i18n import tr
 from ...utils import human_size
@@ -449,13 +449,14 @@ class _BigBatchOpenWorker(QThread):
     completed = Signal(object, object)  # (list[BigFileMeta], list[tuple[str, str]])
     failed = Signal(str)
 
-    def __init__(self, paths: list[str], parent=None) -> None:
+    def __init__(self, paths: list[str], already_loaded: set[str] | None = None, parent=None) -> None:
         super().__init__(parent)
         self.paths = paths
+        self.already_loaded = already_loaded or set()
 
     def run(self) -> None:
         try:
-            metas, errors = open_big_files_batch(self.paths)
+            metas, errors = prepare_and_open_batch(self.paths, already_loaded_orig=self.already_loaded)
         except Exception as exc:
             self.failed.emit(str(exc))
             return
@@ -697,6 +698,8 @@ class BigDataView(QWidget):
         files_hdr.addWidget(self.clear_files_btn)
 
         self.files_list = QListWidget(left_card)
+        self.files_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.files_list.customContextMenuRequested.connect(self._show_files_context_menu)
         self.files_list.currentItemChanged.connect(self._on_file_selected)
 
         self.build_bloom_btn = QPushButton(tr("bd_build_fast_index"), left_card)
@@ -976,7 +979,7 @@ class BigDataView(QWidget):
     def choose_files(self) -> None:
         files, _ = QFileDialog.getOpenFileNames(
             self, tr("bd_choose_files"), "",
-            "Databases & Logs (*.csv *.tsv *.jsonl *.ndjson *.log *.sql *.txt);;All Files (*)",
+            "Databases, Excel, SQLite & Logs (*.csv *.tsv *.jsonl *.ndjson *.log *.sql *.txt *.xlsx *.db *.sqlite *.sqlite3 *.gz);;All Files (*)",
         )
         if files:
             self.add_paths(files)
@@ -987,31 +990,15 @@ class BigDataView(QWidget):
             self.add_paths([folder])
 
     def add_paths(self, paths_in: list[str]) -> None:
-        candidates: list[str] = []
-        seen = set(self._files.keys())
-        for raw in paths_in:
-            p = Path(raw)
-            if p.is_dir():
-                for child in sorted(p.iterdir()):
-                    if child.is_file() and child.suffix.lower() in BIGDATA_EXTENSIONS:
-                        cs = str(child)
-                        if cs not in seen:
-                            seen.add(cs)
-                            candidates.append(cs)
-            elif p.is_file():
-                cs = str(p)
-                if cs not in seen:
-                    seen.add(cs)
-                    candidates.append(cs)
-
-        if not candidates:
+        if not paths_in:
             return
         if self._open_worker is not None and self._open_worker.isRunning():
-            self._open_worker.wait(2000)
+            self._open_worker.wait(3000)
 
+        already = {m.orig_path or p for p, m in self._files.items()} | set(self._files.keys())
         self.idx_bar.setRange(0, 0)
         self.idx_bar.setVisible(True)
-        self._open_worker = _BigBatchOpenWorker(candidates, parent=self)
+        self._open_worker = _BigBatchOpenWorker(list(paths_in), already_loaded=already, parent=self)
         self._open_worker.completed.connect(self._on_batch_open_done)
         self._open_worker.failed.connect(self._on_batch_open_failed)
         self._open_worker.start()
@@ -1030,7 +1017,7 @@ class BigDataView(QWidget):
             self._files[meta.path] = meta
             item = QListWidgetItem(self._format_file_label(meta))
             item.setData(Qt.ItemDataRole.UserRole, meta.path)
-            item.setToolTip(meta.path)
+            item.setToolTip(meta.orig_path or meta.path)
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             item.setCheckState(Qt.CheckState.Checked)
             self.files_list.addItem(item)
@@ -1078,8 +1065,47 @@ class BigDataView(QWidget):
     def _format_file_label(meta: BigFileMeta, hit_count: int | None = None) -> str:
         prefix = "" if meta.fully_indexed else "~"
         bolt = "⚡ " if meta.has_bloom else ""
+        title = meta.display_name or meta.name
         hit_s = f" · {hit_count:,} hits" if hit_count and hit_count > 0 else ""
-        return f"{bolt}{meta.name}\n   {human_size(meta.file_size)} · {prefix}{meta.total_rows:,} rows{hit_s}"
+        enc_s = f" · [{meta.encoding_label}]" if meta.encoding_label else ""
+        return f"{bolt}{title}\n   {human_size(meta.file_size)} · {prefix}{meta.total_rows:,} rows{enc_s}{hit_s}"
+
+    def _show_files_context_menu(self, pos) -> None:
+        item = self.files_list.itemAt(pos)
+        if item is None:
+            return
+        path = item.data(Qt.ItemDataRole.UserRole)
+        meta = self._files.get(path)
+        if meta is None:
+            return
+        menu = QMenu(self)
+        act_export_dec = menu.addAction(tr("bd_save_decoded"))
+        act_open_this = menu.addAction(tr("bd_back_browse"))
+        chosen = menu.exec(self.files_list.viewport().mapToGlobal(pos))
+        if chosen == act_open_this:
+            self.files_list.setCurrentItem(item)
+        elif chosen == act_export_dec:
+            self.export_decoded_copy(meta)
+
+    def export_decoded_copy(self, meta: BigFileMeta) -> None:
+        default_stem = Path(meta.orig_path or meta.path).stem
+        out_path, _ = QFileDialog.getSaveFileName(
+            self,
+            tr("bd_save_decoded"),
+            f"{default_stem}_decoded.csv",
+            "UTF-8 CSV (*.csv);;All Files (*)",
+        )
+        if not out_path:
+            return
+        try:
+            n_rows = export_decoded_file(meta.path, out_path)
+            QMessageBox.information(
+                self,
+                tr("export_success_title"),
+                tr("bd_decoded_saved", rows=f"{n_rows:,}", path=Path(out_path).name),
+            )
+        except Exception as exc:
+            QMessageBox.warning(self, tr("error_prefix"), str(exc))
 
     def _check_all_files(self, checked: bool) -> None:
         state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
@@ -1142,13 +1168,16 @@ class BigDataView(QWidget):
 
     def _update_browse_status(self, meta: BigFileMeta) -> None:
         prefix = "" if meta.fully_indexed else "~"
-        self.status_lbl.setText(tr(
+        status = tr(
             "bd_browse_status",
-            name=meta.name,
+            name=meta.display_name or meta.name,
             rows=f"{prefix}{meta.total_rows:,}",
             size=human_size(meta.file_size),
             cols=len(meta.headers),
-        ))
+        )
+        if meta.encoding_label:
+            status += f" · [{meta.encoding_label}]"
+        self.status_lbl.setText(status)
 
     # -- background sparse + Bloom indexing ----------------------------------
 
@@ -1216,11 +1245,28 @@ class BigDataView(QWidget):
                 name=name, done=human_size(done), total=human_size(total), rows=f"{rows:,}",
             ))
 
+    @staticmethod
+    def _merge_meta_preserve_display(old_meta: BigFileMeta | None, new_meta: BigFileMeta) -> BigFileMeta:
+        if old_meta is None:
+            return new_meta
+        if old_meta.display_name:
+            new_meta.display_name = old_meta.display_name
+        if old_meta.orig_path:
+            new_meta.orig_path = old_meta.orig_path
+        if old_meta.encoding_label and not new_meta.encoding_label:
+            new_meta.encoding_label = old_meta.encoding_label
+        elif old_meta.encoding_label and "→" in old_meta.encoding_label and new_meta.encoding_label and old_meta.encoding_label not in new_meta.encoding_label:
+            prefix = old_meta.encoding_label.split("·", 1)[0].strip()
+            if prefix in ("XLSX → CSV", "SQLite → CSV", "GZip → Decoded"):
+                new_meta.encoding_label = f"{prefix} · {new_meta.encoding_label}"
+        return new_meta
+
     def _on_build_all_done(self, metas: list[BigFileMeta]) -> None:
         self._idx_poll.stop()
         self.idx_bar.setVisible(False)
         self.idx_cancel_btn.setVisible(False)
         for meta in metas:
+            meta = self._merge_meta_preserve_display(self._files.get(meta.path), meta)
             self._files[meta.path] = meta
             if self._active_path == meta.path:
                 self.browse_model.update_row_count(meta)
@@ -1232,6 +1278,7 @@ class BigDataView(QWidget):
         self._idx_poll.stop()
         self.idx_bar.setVisible(False)
         self.idx_cancel_btn.setVisible(False)
+        meta = self._merge_meta_preserve_display(self._files.get(meta.path), meta)
         self._files[meta.path] = meta
         self._refresh_file_labels()
         if self._active_path == meta.path:

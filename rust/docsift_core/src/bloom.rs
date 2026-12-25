@@ -316,10 +316,17 @@ pub fn hash_block_into(data: &[u8], delim: u8, is_win1256: bool, bs: &mut [u64; 
 }
 
 /// Compute the 65,536-bit 5-gram Bloom filter for one 128 KB block slice.
+#[allow(dead_code)]
 pub fn hash_block_bytes(data: &[u8], delim: u8, is_win1256: bool) -> BlockBitset {
     let mut bs = empty_bitset();
     hash_block_into(data, delim, is_win1256, &mut bs);
     bs
+}
+
+/// Hash already-decoded UTF-8 text into a Block-Bloom bitset (for encoded DBs).
+#[inline]
+pub fn hash_decoded_str_into(text: &str, delim: u8, bs: &mut [u64; BLOOM_WORDS]) {
+    hash_block_into(text.as_bytes(), delim, false, bs);
 }
 
 /// Transpose up to `BLOOM_SEG_BLOCKS` flat bitsets (`n_blocks * BLOOM_WORDS` u64s) and write cleanly.

@@ -123,6 +123,7 @@ class _NativeCore:
             self._lib.docsift_big_build_all,
             self._lib.docsift_big_search,
             self._lib.docsift_big_save_edits,
+            self._lib.docsift_big_export_decoded,
             self._lib.docsift_batch_regex_search,
             self._lib.docsift_batch_count_and_snippet,
         ):
@@ -521,30 +522,14 @@ class _NativeCore:
         if not ok:
             err, _ = self._unpack_str(mv, 1)
             raise RuntimeError(err)
-        file_size, total_rows, delim, is_jsonl, fully_indexed, has_bloom, n_headers = struct.unpack_from(
-            "<QQBBBBI", mv, 1
-        )
-        off = 1 + 24
-        headers = []
-        for _ in range(n_headers):
-            h, off = self._unpack_str(mv, off)
-            headers.append(h)
-        return {
-            "path": path,
-            "file_size": file_size,
-            "total_rows": total_rows,
-            "delimiter": chr(delim) if delim else "",
-            "is_jsonl": bool(is_jsonl),
-            "fully_indexed": bool(fully_indexed),
-            "has_bloom": bool(has_bloom),
-            "headers": headers,
-        }
+        meta, _ = self._unpack_big_meta(path, mv, 1)
+        return meta
 
     def _unpack_big_meta(self, path: str, mv: memoryview, off: int) -> tuple[dict, int]:
-        file_size, total_rows, delim, is_jsonl, fully_indexed, has_bloom, n_headers = struct.unpack_from(
-            "<QQBBBBI", mv, off
+        file_size, total_rows, delim, is_jsonl, fully_indexed, has_bloom, encoding_code, n_headers = (
+            struct.unpack_from("<QQBBBBBI", mv, off)
         )
-        off += 24
+        off += 25
         headers = []
         for _ in range(n_headers):
             h, off = self._unpack_str(mv, off)
@@ -557,8 +542,23 @@ class _NativeCore:
             "is_jsonl": bool(is_jsonl),
             "fully_indexed": bool(fully_indexed),
             "has_bloom": bool(has_bloom),
+            "encoding_code": int(encoding_code),
             "headers": headers,
         }, off
+
+    def big_export_decoded(self, path: str, cache_dir: str, out_path: str) -> int:
+        buf = bytearray()
+        self._pack_str(buf, path)
+        self._pack_str(buf, cache_dir)
+        self._pack_str(buf, out_path)
+        raw = bytes(buf)
+        out = self._take_bytes(self._lib.docsift_big_export_decoded(raw, len(raw)))
+        mv = memoryview(out)
+        if mv[0] != 1:
+            err, _ = self._unpack_str(mv, 1)
+            raise RuntimeError(err)
+        (rows,) = struct.unpack_from("<Q", mv, 1)
+        return rows
 
     def big_open_batch(
         self, paths: list[str], cache_dir: str

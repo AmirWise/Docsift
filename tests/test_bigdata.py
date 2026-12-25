@@ -245,3 +245,138 @@ def test_v080_batch_open_and_build_all(tmp_path: Path, monkeypatch):
     warm = search_big_files(files, "09127778801", max_results=50)
     assert len(warm.hits) == 1
     assert warm.hits[0].row_number == 2500
+
+
+def _make_minimal_xlsx(path: Path, rows: list[list[str]]) -> None:
+    import html
+    import zipfile
+
+    ss_items = []
+    ss_map = {}
+
+    def intern(s: str) -> int:
+        if s not in ss_map:
+            ss_map[s] = len(ss_items)
+            ss_items.append(s)
+        return ss_map[s]
+
+    row_xml = []
+    for r_i, row in enumerate(rows, 1):
+        cells_xml = []
+        for c_i, val in enumerate(row):
+            col_let = chr(ord("A") + c_i)
+            idx = intern(val)
+            cells_xml.append(f'<c r="{col_let}{r_i}" t="s"><v>{idx}</v></c>')
+        row_xml.append(f'<row r="{r_i}">{"".join(cells_xml)}</row>')
+
+    ss_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        + "".join(f"<si><t>{html.escape(s)}</t></si>" for s in ss_items)
+        + "</sst>"
+    )
+    sheet_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        f'<sheetData>{"".join(row_xml)}</sheetData>'
+        "</worksheet>"
+    )
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("xl/sharedStrings.xml", ss_xml)
+        zf.writestr("xl/worksheets/sheet1.xml", sheet_xml)
+
+
+def test_v081_recursive_folders_containers_and_auto_decode(tmp_path: Path, monkeypatch):
+    import gzip
+    import sqlite3
+
+    monkeypatch.setenv("DOCSIFT_HOME", str(tmp_path / "home"))
+    from docsift.bigdata import (
+        build_all_indexes, collect_bigdata_files, export_decoded_file,
+        prepare_and_open_batch, read_big_rows,
+    )
+
+    root = tmp_path / "company_leaks"
+    nested_csv_dir = root / "Banks" / "2025"
+    nested_xlsx_dir = root / "ENamad"
+    nested_sql_dir = root / "Archive"
+    nested_gz_dir = root / "Compressed"
+    for d in (nested_csv_dir, nested_xlsx_dir, nested_sql_dir, nested_gz_dir):
+        d.mkdir(parents=True)
+
+    # Non-DB file should be skipped safely during recursive scan
+    (root / "backup.rar").write_bytes(b"Rar!\x1a\x07\x00")
+
+    # 1) Encoded nested CSV (Mojibake + Base64 + \uXXXX + %XX + 0xHex)
+    enc_csv = nested_csv_dir / "encoded_nested.csv"
+    enc_csv.write_text(
+        "ID,NAME,CITY,HASH\n"
+        "1,Ø¹Ù„ÛŒ,2KrZh9ix2KfZhg==,e99a18c428cb38d5f260853678922e03\n"
+        "2,\\u0633\\u0627\\u0631\\u0627,%D8%B4%DB%8C%D8%B1%D8%A7%D8%B2,0xD8A7D8B5D981D987D8A7D986\n",
+        encoding="utf-8",
+    )
+
+    # 2) UTF-16LE CSV inside another nested folder
+    u16_csv = root / "Sharif" / "u16_students.csv"
+    u16_csv.parent.mkdir(parents=True)
+    u16_csv.write_bytes("ID,NAME\r\n10,مریم حسینی\r\n".encode("utf-16"))
+
+    # 3) Excel XLSX inside subfolder
+    xlsx_path = nested_xlsx_dir / "leads.xlsx"
+    _make_minimal_xlsx(xlsx_path, [["ID", "COMPANY"], ["100", "فناوری البرز"]])
+
+    # 4) SQLite DB inside subfolder
+    db_path = nested_sql_dir / "customers.sqlite"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("CREATE TABLE users (id INTEGER, full_name TEXT)")
+    conn.execute("INSERT INTO users VALUES (50, 'رضوانه کاظمی')")
+    conn.commit()
+    conn.close()
+
+    # 5) GZip compressed CSV inside subfolder
+    gz_path = nested_gz_dir / "logs.csv.gz"
+    with gzip.open(gz_path, "wb") as gf:
+        gf.write("ID,EVENT\n7,ورود موفق\n".encode("utf-8"))
+
+    # Recursive walk collects all 5 nested DB files and ignores .rar
+    collected = collect_bigdata_files([root])
+    rels = {disp for _, disp in collected}
+    assert "Banks/2025/encoded_nested.csv" in rels
+    assert "Sharif/u16_students.csv" in rels
+    assert "ENamad/leads.xlsx" in rels
+    assert "Archive/customers.sqlite" in rels
+    assert "Compressed/logs.csv.gz" in rels
+    assert len(collected) == 5
+
+    metas, errs = prepare_and_open_batch([root])
+    assert errs == []
+    assert len(metas) == 5
+
+    by_disp = {m.display_name: m for m in metas}
+    enc_meta = by_disp["Banks/2025/encoded_nested.csv"]
+    assert enc_meta.encoding_code == 4
+    rows_enc = read_big_rows(enc_meta.path, 0, 5)
+    assert rows_enc[0][1] == ["1", "علی", "تهران", "e99a18c428cb38d5f260853678922e03"]
+    assert rows_enc[1][1] == ["2", "سارا", "شیراز", "اصفهان"]
+
+    assert read_big_rows(by_disp["ENamad/leads.xlsx"].path, 0, 5)[0][1] == ["100", "فناوری البرز"]
+    assert read_big_rows(by_disp["Archive/customers.sqlite"].path, 0, 5)[0][1] == ["50", "رضوانه کاظمی"]
+    assert read_big_rows(by_disp["Compressed/logs.csv.gz"].path, 0, 5)[0][1] == ["7", "ورود موفق"]
+    assert read_big_rows(by_disp["Sharif/u16_students.csv"].path, 0, 5)[0][1] == ["10", "مریم حسینی"]
+
+    # Build Bloom + search Persian terms natively across all nested & encoded DBs
+    build_all_indexes([m.path for m in metas], build_bloom=True)
+    resp = search_big_files([m.path for m in metas], "تهران", max_results=50)
+    assert len(resp.hits) == 1
+    assert resp.hits[0].cells[1] == "علی"
+
+    resp_xlsx = search_big_files([m.path for m in metas], "البرز", max_results=50)
+    assert len(resp_xlsx.hits) == 1
+
+    # Export clean decoded UTF-8 copy
+    out_dec = tmp_path / "clean_export.csv"
+    exported_rows = export_decoded_file(enc_meta.path, out_dec)
+    assert exported_rows == 2
+    txt = out_dec.read_text(encoding="utf-8-sig")
+    assert "علی,تهران" in txt
+    assert "سارا,شیراز,اصفهان" in txt

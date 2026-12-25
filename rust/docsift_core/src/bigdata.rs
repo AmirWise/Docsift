@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -36,26 +37,529 @@ const WIN1256_80_FF: [char; 128] = [
     '\u{0651}', '\u{00F9}', '\u{0652}', '\u{00FB}', '\u{00FC}', '\u{200E}', '\u{200F}', '\u{06D2}',
 ];
 
+// Windows-1252 printable mappings for 0x80..0x9F (used to repair UTF-8-as-Win1252 mojibake)
+const WIN1252_80_9F: [char; 32] = [
+    '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
+    '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{008D}', '\u{017D}', '\u{008F}',
+    '\u{0090}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
+    '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}', '\u{009D}', '\u{017E}', '\u{0178}',
+];
+
 #[inline]
-fn decode_bytes_smart(raw: &[u8], prefer_win1256: bool) -> String {
-    if !prefer_win1256 {
-        if let Ok(s) = std::str::from_utf8(raw) {
-            return s.to_owned();
-        }
+fn char_to_win1252_byte(c: char) -> Option<u8> {
+    let cp = c as u32;
+    if cp <= 0x7F || (0xA0..=0xFF).contains(&cp) {
+        return Some(cp as u8);
     }
-    // Check if valid UTF-8 when not forced win1256
-    if prefer_win1256 {
-        let mut out = String::with_capacity(raw.len());
-        for &b in raw {
-            if b < 0x80 {
-                out.push(b as char);
+    WIN1252_80_9F.iter().position(|&ch| ch == c).map(|i| (0x80 + i) as u8)
+}
+
+#[inline]
+fn char_to_win1256_byte(c: char) -> Option<u8> {
+    let cp = c as u32;
+    if cp < 0x80 {
+        return Some(cp as u8);
+    }
+    WIN1256_80_FF.iter().position(|&ch| ch == c).map(|i| (0x80 + i) as u8)
+}
+
+#[inline]
+fn is_persian_or_arabic_script(ch: char) -> bool {
+    matches!(ch, '\u{0600}'..='\u{06FF}' | '\u{0750}'..='\u{077F}' | '\u{FB50}'..='\u{FDFF}' | '\u{FE70}'..='\u{FEFF}')
+}
+
+#[inline]
+fn has_no_bad_controls(s: &str) -> bool {
+    !s.chars().any(|c| {
+        let cp = c as u32;
+        (cp < 0x20 && !matches!(c, '\t' | '\n' | '\r')) || c == '\u{FFFD}'
+    })
+}
+
+#[inline]
+fn count_script_chars(s: &str) -> usize {
+    s.chars().filter(|&c| is_persian_or_arabic_script(c)).count()
+}
+
+#[inline]
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[inline]
+fn b64_val(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn try_decode_base64_bytes(trimmed: &str) -> Option<Vec<u8>> {
+    let b = trimmed.as_bytes();
+    let n = b.len();
+    if n < 8 || (n & 3) != 0 {
+        return None;
+    }
+    let pad = if trimmed.ends_with("==") {
+        2
+    } else if trimmed.ends_with('=') {
+        1
+    } else {
+        0
+    };
+    for &ch in &b[..n - pad] {
+        b64_val(ch)?;
+    }
+    let mut out = Vec::with_capacity((n / 4) * 3);
+    let mut i = 0usize;
+    while i < n {
+        let v0 = b64_val(b[i])?;
+        let v1 = b64_val(b[i + 1])?;
+        let v2 = if b[i + 2] == b'=' { 0 } else { b64_val(b[i + 2])? };
+        let v3 = if b[i + 3] == b'=' { 0 } else { b64_val(b[i + 3])? };
+        out.push((v0 << 2) | (v1 >> 4));
+        if b[i + 2] != b'=' {
+            out.push((v1 << 4) | (v2 >> 2));
+        }
+        if b[i + 3] != b'=' {
+            out.push((v2 << 6) | v3);
+        }
+        i += 4;
+    }
+    Some(out)
+}
+
+fn try_fix_mojibake_once(s: &str) -> Option<String> {
+    // 1. UTF-8 bytes misinterpreted as Latin-1 / Windows-1252 (e.g. `ØªÙ‡Ø±Ø§Ù†` -> `تهران`)
+    let has_latin1_artifact = s
+        .chars()
+        .any(|c| matches!(c, '\u{00C0}'..='\u{00FF}') || WIN1252_80_9F.contains(&c));
+    if has_latin1_artifact {
+        let mut raw = Vec::with_capacity(s.len());
+        let mut ok = true;
+        for c in s.chars() {
+            if let Some(b) = char_to_win1252_byte(c) {
+                raw.push(b);
             } else {
-                out.push(WIN1256_80_FF[(b - 0x80) as usize]);
+                ok = false;
+                break;
             }
         }
-        return out;
+        if ok && raw.len() >= 2 {
+            if let Ok(decoded) = std::str::from_utf8(&raw) {
+                if decoded != s && has_no_bad_controls(decoded) {
+                    let orig_lat = s.chars().filter(|&c| matches!(c, '\u{00C0}'..='\u{00FF}')).count();
+                    let dec_lat = decoded.chars().filter(|&c| matches!(c, '\u{00C0}'..='\u{00FF}')).count();
+                    if count_script_chars(decoded) > count_script_chars(s) || dec_lat < orig_lat {
+                        return Some(decoded.to_string());
+                    }
+                }
+            }
+        }
     }
-    // Fallback to Windows-1256 on invalid UTF-8
+
+    // 2. UTF-8 bytes misinterpreted as Windows-1256 (e.g. `طھظ‡ط±ط§ظ†` -> `تهران`)
+    let has_win1256_artifact = s.chars().any(|c| {
+        matches!(
+            c,
+            '§' | '±' | '©' | '®' | '‡' | '†' | 'ƒ' | '€' | '¥' | '¤' | '¦' | '«' | '»' | 'ھ' | 'ٹ' | 'ڈ' | 'ڑ' | 'ں'
+        )
+    });
+    if has_win1256_artifact {
+        let mut raw = Vec::with_capacity(s.len());
+        let mut ok = true;
+        for c in s.chars() {
+            if let Some(b) = char_to_win1256_byte(c) {
+                raw.push(b);
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok && raw.len() >= 4 {
+            if let Ok(decoded) = std::str::from_utf8(&raw) {
+                if decoded != s
+                    && has_no_bad_controls(decoded)
+                    && count_script_chars(decoded) >= 2
+                {
+                    return Some(decoded.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn decode_unicode_and_hex_escapes(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let n = b.len();
+    if !b.contains(&b'\\') {
+        return None;
+    }
+    let mut out = String::with_capacity(n);
+    let mut changed = false;
+    let mut i = 0usize;
+    let mut pending_bytes: Vec<u8> = Vec::new();
+
+    let flush_pending = |pending: &mut Vec<u8>, out: &mut String, changed: &mut bool| -> bool {
+        if pending.is_empty() {
+            return true;
+        }
+        if let Ok(valid) = std::str::from_utf8(pending) {
+            if has_no_bad_controls(valid) {
+                out.push_str(valid);
+                pending.clear();
+                *changed = true;
+                return true;
+            }
+        }
+        // Fallback as Win-1256 only if all bytes >= 0x80 and valid Persian letters
+        if pending.iter().all(|&x| x >= 0x20) {
+            let dec = decode_bytes_win1256(pending);
+            out.push_str(&dec);
+            pending.clear();
+            *changed = true;
+            return true;
+        }
+        pending.clear();
+        false
+    };
+
+    while i < n {
+        if b[i] == b'\\' && i + 1 < n {
+            let next = b[i + 1];
+            if (next == b'u' || next == b'U') && i + 5 < n {
+                if b[i + 2] == b'{' {
+                    if let Some(close) = b[i + 3..].iter().position(|&c| c == b'}') {
+                        let hex = &s[i + 3..i + 3 + close];
+                        if (1..=6).contains(&hex.len()) {
+                            if let Ok(cp) = u32::from_str_radix(hex, 16) {
+                                if let Some(ch) = char::from_u32(cp) {
+                                    let _ = flush_pending(&mut pending_bytes, &mut out, &mut changed);
+                                    out.push(ch);
+                                    changed = true;
+                                    i += 4 + close;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                } else if let Ok(code1) = u16::from_str_radix(&s[i + 2..i + 6], 16) {
+                    let _ = flush_pending(&mut pending_bytes, &mut out, &mut changed);
+                    if (0xD800..=0xDBFF).contains(&code1) && i + 11 < n && b[i + 6] == b'\\' && (b[i + 7] == b'u' || b[i + 7] == b'U') {
+                        if let Ok(code2) = u16::from_str_radix(&s[i + 8..i + 12], 16) {
+                            if (0xDC00..=0xDFFF).contains(&code2) {
+                                let hi = (code1 as u32) - 0xD800;
+                                let lo = (code2 as u32) - 0xDC00;
+                                if let Some(ch) = char::from_u32(0x10000 + ((hi << 10) | lo)) {
+                                    out.push(ch);
+                                    changed = true;
+                                    i += 12;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(ch) = char::from_u32(code1 as u32) {
+                        out.push(ch);
+                        changed = true;
+                        i += 6;
+                        continue;
+                    }
+                }
+            } else if next == b'x' && i + 3 < n {
+                if let (Some(h), Some(l)) = (hex_val(b[i + 2]), hex_val(b[i + 3])) {
+                    pending_bytes.push((h << 4) | l);
+                    i += 4;
+                    continue;
+                }
+            }
+        }
+        if !pending_bytes.is_empty() {
+            if !flush_pending(&mut pending_bytes, &mut out, &mut changed) {
+                return None;
+            }
+        }
+        if let Some(ch) = s[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if !pending_bytes.is_empty() && !flush_pending(&mut pending_bytes, &mut out, &mut changed) {
+        return None;
+    }
+    if changed { Some(out) } else { None }
+}
+
+fn decode_percent_utf8(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let n = b.len();
+    if !b.contains(&b'%') {
+        return None;
+    }
+    let mut out = String::with_capacity(n);
+    let mut changed = false;
+    let mut i = 0usize;
+    while i < n {
+        if b[i] == b'%' && i + 2 < n {
+            if let (Some(_h0), Some(_l0)) = (hex_val(b[i + 1]), hex_val(b[i + 2])) {
+                let start = i;
+                let mut raw = Vec::new();
+                while i + 2 < n && b[i] == b'%' {
+                    if let (Some(hh), Some(ll)) = (hex_val(b[i + 1]), hex_val(b[i + 2])) {
+                        raw.push((hh << 4) | ll);
+                        i += 3;
+                    } else {
+                        break;
+                    }
+                }
+                let has_high = raw.iter().any(|&x| x >= 0x80);
+                if let Ok(decoded) = std::str::from_utf8(&raw) {
+                    if has_no_bad_controls(decoded) && (has_high || (raw.len() >= 2 && raw.iter().all(|&x| x >= 0x20 && x < 0x7F))) {
+                        out.push_str(decoded);
+                        changed = true;
+                        continue;
+                    }
+                }
+                out.push_str(&s[start..i]);
+                continue;
+            }
+        }
+        if let Some(ch) = s[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if changed { Some(out) } else { None }
+}
+
+fn decode_html_entities(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    if !b.contains(&b'&') || !b.contains(&b';') {
+        return None;
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut changed = false;
+    let mut i = 0usize;
+    while i < s.len() {
+        if b[i] == b'&' {
+            if let Some(semi_rel) = s[i + 1..].find(';') {
+                if semi_rel >= 2 && semi_rel <= 12 {
+                    let ent = &s[i + 1..i + 1 + semi_rel];
+                    let decoded_ch: Option<char> = if let Some(rest) = ent.strip_prefix("#x").or_else(|| ent.strip_prefix("#X")) {
+                        u32::from_str_radix(rest, 16).ok().and_then(char::from_u32)
+                    } else if let Some(rest) = ent.strip_prefix('#') {
+                        rest.parse::<u32>().ok().and_then(char::from_u32)
+                    } else {
+                        match ent {
+                            "quot" => Some('"'),
+                            "apos" => Some('\''),
+                            "amp" => Some('&'),
+                            "lt" => Some('<'),
+                            "gt" => Some('>'),
+                            "nbsp" => Some(' '),
+                            "zwnj" => Some('\u{200C}'),
+                            "zwj" => Some('\u{200D}'),
+                            "ndash" => Some('–'),
+                            "mdash" => Some('—'),
+                            _ => None,
+                        }
+                    };
+                    if let Some(ch) = decoded_ch {
+                        out.push(ch);
+                        changed = true;
+                        i += semi_rel + 2;
+                        continue;
+                    }
+                }
+            }
+        }
+        if let Some(ch) = s[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if changed { Some(out) } else { None }
+}
+
+fn try_decode_hex_text(trimmed: &str) -> Option<String> {
+    let (prefixed, hex_str) = if let Some(rest) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+        (true, rest)
+    } else if let Some(rest) = trimmed.strip_prefix("\\x") {
+        (true, rest)
+    } else {
+        (false, trimmed)
+    };
+    let hb = hex_str.as_bytes();
+    if hb.len() < if prefixed { 6 } else { 12 } || (hb.len() & 1) != 0 {
+        return None;
+    }
+    let mut raw = Vec::with_capacity(hb.len() / 2);
+    for pair in hb.chunks_exact(2) {
+        let h = hex_val(pair[0])?;
+        let l = hex_val(pair[1])?;
+        raw.push((h << 4) | l);
+    }
+    if let Ok(decoded) = std::str::from_utf8(&raw) {
+        if has_no_bad_controls(decoded) {
+            let scripts = count_script_chars(decoded);
+            if scripts > 0 || (prefixed && decoded.chars().all(|c| !c.is_control()) && (decoded.contains(' ') || decoded.len() >= 4 && decoded.chars().any(|c| c.is_alphabetic()))) {
+                return Some(decoded.to_string());
+            }
+        }
+    }
+    if prefixed {
+        let win = decode_bytes_win1256(&raw);
+        let letters = count_script_chars(&win);
+        if letters >= 2 && win.chars().all(|c| !c.is_control()) && letters * 2 >= win.chars().count() {
+            return Some(win);
+        }
+    }
+    None
+}
+
+fn try_decode_base64_text(trimmed: &str) -> Option<String> {
+    let has_pad_or_sym = trimmed.ends_with('=') || trimmed.contains('+') || trimmed.contains('/');
+    let raw = try_decode_base64_bytes(trimmed)?;
+    if raw.len() < 3 {
+        return None;
+    }
+    if let Ok(decoded) = std::str::from_utf8(&raw) {
+        if has_no_bad_controls(decoded) {
+            let script_cnt = count_script_chars(decoded);
+            if script_cnt >= 1 {
+                return Some(decoded.to_string());
+            }
+            if has_pad_or_sym {
+                let all_ascii_print = decoded.bytes().all(|b| (0x20..=0x7E).contains(&b) || b == b'\t' || b == b'\n' || b == b'\r');
+                let has_alpha_or_space = decoded.bytes().any(|b| b.is_ascii_alphabetic()) && (decoded.contains(' ') || decoded.len() >= 4);
+                if all_ascii_print && has_alpha_or_space {
+                    return Some(decoded.to_string());
+                }
+            }
+        }
+    }
+    if has_pad_or_sym {
+        // Padded Win-1256 Persian Base64
+        let is_persian_win1256_bytes = raw.iter().all(|&b| {
+            b == b' ' || b.is_ascii_digit() || matches!(b, 0xC1..=0xDA | 0xDF | 0xE1 | 0xE3..=0xE6 | 0xEC | 0xED | 0x81 | 0x8D | 0x8E | 0x90 | 0x98 | 0x9D)
+        });
+        if is_persian_win1256_bytes {
+            let win = decode_bytes_win1256(&raw);
+            if count_script_chars(&win) >= 2 {
+                return Some(win);
+            }
+        }
+    }
+    None
+}
+
+#[inline]
+fn needs_smart_decode(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.is_empty() {
+        return false;
+    }
+    let mut has_backslash = false;
+    let mut has_percent = false;
+    let mut has_amp_semi = false;
+    let mut has_non_ascii_trigger = false;
+
+    for &byte in b {
+        if byte == 0xC2 || byte == 0xC3 {
+            has_non_ascii_trigger = true;
+            break;
+        }
+        if byte == b'\\' {
+            has_backslash = true;
+        } else if byte == b'%' {
+            has_percent = true;
+        } else if byte == b'&' {
+            has_amp_semi = true;
+        }
+    }
+    if has_non_ascii_trigger || has_backslash || has_percent || (has_amp_semi && b.contains(&b';')) {
+        return true;
+    }
+    if s.chars().any(|c| matches!(c, '€' | 'ƒ' | '„' | '†' | '‡' | '‰' | '‹' | '›' | '§' | '±' | 'ھ' | '©' | '®')) {
+        return true;
+    }
+    let trimmed = s.trim();
+    let tb = trimmed.as_bytes();
+    if tb.starts_with(b"0x") || tb.starts_with(b"0X") {
+        return tb.len() >= 8;
+    }
+    if tb.len() >= 8 && (tb.len() & 3) == 0 && tb.iter().all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'=')) {
+        return true;
+    }
+    if tb.len() >= 12 && (tb.len() & 1) == 0 && tb.iter().all(|&c| c.is_ascii_hexdigit()) {
+        return true;
+    }
+    false
+}
+
+/// Automatically decode obfuscated / double-encoded / escaped database text into clean UTF-8.
+/// Zero-allocation fast path when no encoding signatures are present.
+pub fn decode_encoded_text_smart(s: &str) -> Cow<'_, str> {
+    if !needs_smart_decode(s) {
+        return Cow::Borrowed(s);
+    }
+    let mut cur: Option<String> = None;
+    for _pass in 0..2 {
+        let cur_ref = cur.as_deref().unwrap_or(s);
+        let mut changed_pass = false;
+
+        if let Some(fixed) = try_fix_mojibake_once(cur_ref) {
+            cur = Some(fixed);
+            changed_pass = true;
+        }
+        if let Some(unesc) = decode_unicode_and_hex_escapes(cur.as_deref().unwrap_or(s)) {
+            cur = Some(unesc);
+            changed_pass = true;
+        }
+        if let Some(pct) = decode_percent_utf8(cur.as_deref().unwrap_or(s)) {
+            cur = Some(pct);
+            changed_pass = true;
+        }
+        if let Some(ent) = decode_html_entities(cur.as_deref().unwrap_or(s)) {
+            cur = Some(ent);
+            changed_pass = true;
+        }
+        let trimmed = cur.as_deref().unwrap_or(s).trim();
+        if let Some(hex_dec) = try_decode_hex_text(trimmed) {
+            cur = Some(hex_dec);
+            changed_pass = true;
+        } else if let Some(b64_dec) = try_decode_base64_text(trimmed) {
+            cur = Some(b64_dec);
+            changed_pass = true;
+        }
+        if !changed_pass {
+            break;
+        }
+    }
+    match cur {
+        Some(v) => Cow::Owned(v),
+        None => Cow::Borrowed(s),
+    }
+}
+
+#[inline]
+fn decode_bytes_win1256(raw: &[u8]) -> String {
     let mut out = String::with_capacity(raw.len());
     for &b in raw {
         if b < 0x80 {
@@ -67,14 +571,75 @@ fn decode_bytes_smart(raw: &[u8], prefer_win1256: bool) -> String {
     out
 }
 
+#[inline]
+fn decode_utf8_with_win1256_fallback(raw: &[u8]) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    let n = raw.len();
+    while i < n {
+        match std::str::from_utf8(&raw[i..]) {
+            Ok(valid) => {
+                out.push_str(valid);
+                break;
+            }
+            Err(err) => {
+                let good = err.valid_up_to();
+                if good > 0 {
+                    out.push_str(unsafe { std::str::from_utf8_unchecked(&raw[i..i + good]) });
+                    i += good;
+                }
+                let bad_len = err.error_len().unwrap_or(1).min(n - i);
+                for &b in &raw[i..i + bad_len] {
+                    if b < 0x80 {
+                        out.push(b as char);
+                    } else {
+                        out.push(WIN1256_80_FF[(b - 0x80) as usize]);
+                    }
+                }
+                i += bad_len;
+            }
+        }
+    }
+    out
+}
+
+#[inline]
+fn decode_bytes_smart(raw: &[u8], prefer_win1256: bool) -> String {
+    if !prefer_win1256 {
+        if let Ok(s) = std::str::from_utf8(raw) {
+            return decode_encoded_text_smart(s).into_owned();
+        }
+        let mixed = decode_utf8_with_win1256_fallback(raw);
+        return decode_encoded_text_smart(&mixed).into_owned();
+    }
+    let win = decode_bytes_win1256(raw);
+    decode_encoded_text_smart(&win).into_owned()
+}
+
+#[inline]
+fn decode_bytes_raw_only(raw: &[u8], prefer_win1256: bool) -> String {
+    if !prefer_win1256 {
+        if let Ok(s) = std::str::from_utf8(raw) {
+            return s.to_owned();
+        }
+        return decode_utf8_with_win1256_fallback(raw);
+    }
+    decode_bytes_win1256(raw)
+}
+
 #[derive(Debug, Clone)]
 pub struct BigFileIndex {
     pub path: String,
+    pub source_path: String,
     pub file_size: u64,
     pub mtime_secs: u64,
+    pub source_size: u64,
+    pub source_mtime: u64,
     pub delimiter: u8, // b',' b'\t' b';' b'|' or 0 for raw line mode
     pub is_jsonl: bool,
     pub is_win1256: bool,
+    pub is_encoded_text: bool,
+    pub encoding_code: u8, // 0=UTF-8, 1=Win-1256, 2=UTF-16LE, 3=UTF-16BE, 4=Auto-Decoded, 5=Blob-Decoded
     pub headers: Vec<String>,
     pub data_start_offset: u64,
     pub stride: u64,
@@ -179,17 +744,228 @@ pub fn big_index_progress() -> (u64, u64, u64) {
     )
 }
 
-/// Detect CSV delimiter from the first 64 KB sample.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RawStreamEncoding {
+    Utf16Le,
+    Utf16Be,
+}
+
+#[inline]
+fn trim_utf8_tail(s: &[u8]) -> &[u8] {
+    let n = s.len();
+    if n == 0 {
+        return s;
+    }
+    let start = n.saturating_sub(4);
+    for i in (start..n).rev() {
+        let b = s[i];
+        if b < 0x80 {
+            break;
+        }
+        if b >= 0xC0 {
+            let expected = if b >= 0xF0 { 4 } else if b >= 0xE0 { 3 } else { 2 };
+            if i + expected > n {
+                return &s[..i];
+            }
+            break;
+        }
+    }
+    s
+}
+
+fn classify_utf8_vs_win1256(slice: &[u8]) -> bool {
+    let trimmed = trim_utf8_tail(slice);
+    if std::str::from_utf8(trimmed).is_ok() {
+        return false;
+    }
+    let mut i = 0usize;
+    let n = trimmed.len();
+    let mut valid_mb = 0usize;
+    let mut invalid = 0usize;
+    while i < n {
+        let b0 = trimmed[i];
+        if b0 < 0x80 {
+            i += 1;
+        } else if (0xC2..=0xDF).contains(&b0) && i + 1 < n && (trimmed[i + 1] & 0xC0) == 0x80 {
+            valid_mb += 1;
+            i += 2;
+        } else if (0xE0..=0xEF).contains(&b0)
+            && i + 2 < n
+            && (trimmed[i + 1] & 0xC0) == 0x80
+            && (trimmed[i + 2] & 0xC0) == 0x80
+        {
+            valid_mb += 1;
+            i += 3;
+        } else if (0xF0..=0xF4).contains(&b0)
+            && i + 3 < n
+            && (trimmed[i + 1] & 0xC0) == 0x80
+            && (trimmed[i + 2] & 0xC0) == 0x80
+            && (trimmed[i + 3] & 0xC0) == 0x80
+        {
+            valid_mb += 1;
+            i += 4;
+        } else {
+            invalid += 1;
+            i += 1;
+        }
+    }
+    invalid > 0 && valid_mb < invalid * 4
+}
+
+fn detect_utf16_encoding(sample: &[u8]) -> Option<(RawStreamEncoding, usize)> {
+    if sample.starts_with(&[0xFF, 0xFE]) {
+        return Some((RawStreamEncoding::Utf16Le, 2));
+    }
+    if sample.starts_with(&[0xFE, 0xFF]) {
+        return Some((RawStreamEncoding::Utf16Be, 2));
+    }
+    let check_len = sample.len().min(4096) & !1;
+    if check_len >= 32 {
+        let mut even_zeros = 0usize;
+        let mut odd_zeros = 0usize;
+        for (idx, &b) in sample[..check_len].iter().enumerate() {
+            if b == 0 {
+                if (idx & 1) == 0 {
+                    even_zeros += 1;
+                } else {
+                    odd_zeros += 1;
+                }
+            }
+        }
+        let pairs = check_len / 2;
+        if odd_zeros * 4 > pairs && even_zeros * 20 < pairs {
+            return Some((RawStreamEncoding::Utf16Le, 0));
+        }
+        if even_zeros * 4 > pairs && odd_zeros * 20 < pairs {
+            return Some((RawStreamEncoding::Utf16Be, 0));
+        }
+    }
+    None
+}
+
+fn sample_has_encoded_cells(slice: &[u8], delim: u8, is_win1256: bool) -> bool {
+    let trimmed = trim_utf8_tail(slice);
+    let mut transformed = 0usize;
+    let mut inspected = 0usize;
+    for line in trimmed.split(|&b| b == b'\n').take(120) {
+        if line.is_empty() {
+            continue;
+        }
+        if delim == 0 {
+            let raw_s = decode_bytes_raw_only(line, is_win1256);
+            inspected += 1;
+            if let Cow::Owned(dec) = decode_encoded_text_smart(&raw_s) {
+                if dec != raw_s {
+                    transformed += 1;
+                    if transformed >= 2 {
+                        return true;
+                    }
+                }
+            }
+        } else {
+            let raw_s = decode_bytes_raw_only(line, is_win1256);
+            for cell in raw_s.split(delim as char) {
+                let c = cell.trim().trim_matches('"');
+                if c.is_empty() {
+                    continue;
+                }
+                inspected += 1;
+                if let Cow::Owned(dec) = decode_encoded_text_smart(c) {
+                    if dec != c {
+                        transformed += 1;
+                        if transformed >= 2 {
+                            return true;
+                        }
+                    }
+                }
+                if inspected >= 1500 {
+                    break;
+                }
+            }
+        }
+        if inspected >= 1500 {
+            break;
+        }
+    }
+    transformed >= 1 && inspected <= 30
+}
+
+fn transcode_utf16_to_utf8_file(
+    src_path: &Path,
+    dst_path: &Path,
+    is_le: bool,
+    bom_off: usize,
+) -> Result<(), String> {
+    if let Some(parent) = dst_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp_path = dst_path.with_extension("tmp");
+    let mut src = File::open(src_path).map_err(|e| format!("open utf16 failed: {e}"))?;
+    if bom_off > 0 {
+        src.seek(SeekFrom::Start(bom_off as u64))
+            .map_err(|e| format!("seek utf16 failed: {e}"))?;
+    }
+    let mut dst = File::create(&tmp_path).map_err(|e| format!("create utf8 mirror failed: {e}"))?;
+    let mut raw_buf = vec![0u8; 4 * 1024 * 1024];
+    let mut u16_buf: Vec<u16> = Vec::with_capacity(2 * 1024 * 1024);
+    let mut out_str = String::with_capacity(3 * 1024 * 1024);
+    let mut odd_carry: Option<u8> = None;
+
+    loop {
+        let n = src.read(&mut raw_buf).map_err(|e| format!("read utf16 failed: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        let mut slice = &raw_buf[..n];
+        u16_buf.clear();
+        if let Some(prev) = odd_carry.take() {
+            if !slice.is_empty() {
+                let w = if is_le {
+                    u16::from_le_bytes([prev, slice[0]])
+                } else {
+                    u16::from_be_bytes([prev, slice[0]])
+                };
+                u16_buf.push(w);
+                slice = &slice[1..];
+            }
+        }
+        let pairs = slice.len() / 2;
+        for chunk in slice[..pairs * 2].chunks_exact(2) {
+            let w = if is_le {
+                u16::from_le_bytes([chunk[0], chunk[1]])
+            } else {
+                u16::from_be_bytes([chunk[0], chunk[1]])
+            };
+            u16_buf.push(w);
+        }
+        if (slice.len() & 1) != 0 {
+            odd_carry = Some(slice[slice.len() - 1]);
+        }
+        out_str.clear();
+        for ch_res in std::char::decode_utf16(u16_buf.iter().copied()) {
+            match ch_res {
+                Ok(ch) => out_str.push(ch),
+                Err(_) => out_str.push('\u{FFFD}'),
+            }
+        }
+        dst.write_all(out_str.as_bytes())
+            .map_err(|e| format!("write utf8 mirror failed: {e}"))?;
+    }
+    dst.flush().map_err(|e| format!("flush utf8 mirror failed: {e}"))?;
+    drop(dst);
+    let _ = fs::remove_file(dst_path);
+    fs::rename(&tmp_path, dst_path).map_err(|e| format!("rename utf8 mirror failed: {e}"))?;
+    Ok(())
+}
+
+/// Detect delimiter, UTF-16/Win-1256 encoding, and whether cells need inline decoding.
 fn detect_format(path: &Path, sample: &[u8]) -> (u8, bool, bool, u64) {
     let mut start_off = 0u64;
     if sample.starts_with(&[0xEF, 0xBB, 0xBF]) {
         start_off = 3;
     }
     let slice = &sample[start_off as usize..];
-    let is_win1256 = match std::str::from_utf8(slice) {
-        Ok(_) => false,
-        Err(e) => e.error_len().is_some() || e.valid_up_to() + 4 < slice.len(),
-    };
+    let is_win1256 = classify_utf8_vs_win1256(slice);
 
     let ext = path
         .extension()
@@ -435,16 +1211,27 @@ fn cache_file_path(cache_dir: &str, path: &str, size: u64, mtime: u64) -> PathBu
     Path::new(cache_dir).join(format!("{key}.didx"))
 }
 
-fn load_cached_index(cache_path: &Path, path: &str, size: u64, mtime: u64) -> Option<BigFileIndex> {
+fn load_cached_index(
+    cache_path: &Path,
+    path: &str,
+    source_path: &str,
+    size: u64,
+    mtime: u64,
+    source_size: u64,
+    source_mtime: u64,
+    encoding_override: Option<u8>,
+) -> Option<BigFileIndex> {
     let raw = fs::read(cache_path).ok()?;
     if raw.len() < 32 {
         return None;
     }
     let magic = &raw[0..6];
-    let is_v2 = if magic == b"DIDX02" {
-        true
+    let (is_v2, is_v3) = if magic == b"DIDX03" {
+        (true, true)
+    } else if magic == b"DIDX02" {
+        (true, false)
     } else if magic == b"DIDX01" {
-        false
+        (false, false)
     } else {
         return None;
     };
@@ -471,6 +1258,15 @@ fn load_cached_index(cache_path: &Path, path: &str, size: u64, mtime: u64) -> Op
     let is_jsonl = raw.get(off + 1).copied()? != 0;
     let is_win1256 = raw.get(off + 2).copied()? != 0;
     off += 3;
+    let (is_encoded_text, stored_enc) = if is_v3 {
+        let enc_t = raw.get(off).copied()? != 0;
+        let enc_c = raw.get(off + 1).copied()?;
+        off += 2;
+        (enc_t, enc_c)
+    } else {
+        (false, u8::from(is_win1256))
+    };
+    let encoding_code = encoding_override.unwrap_or(stored_enc);
     let data_start_offset = rd_u64(&raw, &mut off)?;
     let stride = rd_u64(&raw, &mut off)?;
     let total_rows = rd_u64(&raw, &mut off)?;
@@ -497,11 +1293,16 @@ fn load_cached_index(cache_path: &Path, path: &str, size: u64, mtime: u64) -> Op
     }
     Some(BigFileIndex {
         path: path.to_string(),
+        source_path: source_path.to_string(),
         file_size: size,
         mtime_secs: mtime,
+        source_size,
+        source_mtime,
         delimiter: delim,
         is_jsonl,
         is_win1256,
+        is_encoded_text,
+        encoding_code,
         headers,
         data_start_offset,
         stride,
@@ -517,12 +1318,14 @@ fn save_cached_index(cache_path: &Path, idx: &BigFileIndex) {
         let _ = fs::create_dir_all(parent);
     }
     let mut out = Vec::with_capacity(64 + idx.checkpoints.len() * 16);
-    out.extend_from_slice(b"DIDX02");
+    out.extend_from_slice(b"DIDX03");
     out.extend_from_slice(&idx.file_size.to_le_bytes());
     out.extend_from_slice(&idx.mtime_secs.to_le_bytes());
     out.push(idx.delimiter);
     out.push(u8::from(idx.is_jsonl));
     out.push(u8::from(idx.is_win1256));
+    out.push(u8::from(idx.is_encoded_text));
+    out.push(idx.encoding_code);
     out.extend_from_slice(&idx.data_start_offset.to_le_bytes());
     out.extend_from_slice(&idx.stride.to_le_bytes());
     out.extend_from_slice(&idx.total_rows.to_le_bytes());
@@ -559,12 +1362,12 @@ fn lookup_cp_by_offset(idx: &BigFileIndex, target_offset: u64) -> (u64, u64) {
     idx.checkpoints[pos.saturating_sub(1)]
 }
 
-/// Quickly open a massive file (reads only first 128 KB or loads `.didx` cache) so the UI renders in <5ms.
+/// Quickly open a massive file (auto-transcoding UTF-16 or loading `.didx` cache) so the UI renders in <5ms.
 pub fn open_big_file(path_str: &str, cache_dir: &str) -> Result<Arc<BigFileIndex>, String> {
-    let path = Path::new(path_str);
-    let meta = fs::metadata(path).map_err(|e| format!("open failed: {e}"))?;
-    let file_size = meta.len();
-    let mtime_secs = meta
+    let source_path_obj = Path::new(path_str);
+    let source_meta = fs::metadata(source_path_obj).map_err(|e| format!("open failed: {e}"))?;
+    let source_size = source_meta.len();
+    let source_mtime = source_meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
@@ -575,8 +1378,8 @@ pub fn open_big_file(path_str: &str, cache_dir: &str) -> Result<Arc<BigFileIndex
     {
         let guard = store().lock().unwrap();
         if let Some(existing) = guard.get(path_str) {
-            if existing.file_size == file_size && existing.mtime_secs == mtime_secs {
-                if !existing.has_bloom && bloom::has_valid_bloom(cache_dir, path_str, file_size, mtime_secs) {
+            if existing.source_size == source_size && existing.source_mtime == source_mtime {
+                if !existing.has_bloom && bloom::has_valid_bloom(cache_dir, &existing.path, existing.file_size, existing.mtime_secs) {
                     let mut cloned = (**existing).clone();
                     cloned.has_bloom = true;
                     let arc = Arc::new(cloned);
@@ -589,24 +1392,111 @@ pub fn open_big_file(path_str: &str, cache_dir: &str) -> Result<Arc<BigFileIndex
         }
     }
 
+    // Read small initial sample to check UTF-16 / whole-blob encoding before choosing mirror vs direct path
+    let mut f_src = File::open(source_path_obj).map_err(|e| format!("open failed: {e}"))?;
+    let mut src_sample = vec![0u8; (source_size.min(131_072)) as usize];
+    f_src.read_exact(&mut src_sample).map_err(|e| format!("read failed: {e}"))?;
+    drop(f_src);
+
+    let mut active_path_str = path_str.to_string();
+    let mut active_size = source_size;
+    let mut active_mtime = source_mtime;
+    let mut encoding_override: Option<u8> = None;
+
+    if let Some((enc, bom_off)) = detect_utf16_encoding(&src_sample) {
+        let is_le = enc == RawStreamEncoding::Utf16Le;
+        encoding_override = Some(if is_le { 2 } else { 3 });
+        let key = crate::text::content_hash_hex(format!("{path_str}|{source_size}|{source_mtime}|u16").as_bytes());
+        let mirror_dir = if cache_dir.is_empty() {
+            std::env::temp_dir().join("docsift_dec_cache")
+        } else {
+            PathBuf::from(cache_dir)
+        };
+        let mirror_path = mirror_dir.join(format!("{key}.utf8.csv"));
+        if !mirror_path.exists() || fs::metadata(&mirror_path).map(|m| m.len()).unwrap_or(0) == 0 {
+            transcode_utf16_to_utf8_file(source_path_obj, &mirror_path, is_le, bom_off)?;
+        }
+        let m_meta = fs::metadata(&mirror_path).map_err(|e| format!("mirror stat failed: {e}"))?;
+        active_path_str = mirror_path.to_string_lossy().into_owned();
+        active_size = m_meta.len();
+        active_mtime = m_meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut fm = File::open(&mirror_path).map_err(|e| format!("mirror open failed: {e}"))?;
+        src_sample = vec![0u8; (active_size.min(131_072)) as usize];
+        fm.read_exact(&mut src_sample).map_err(|e| format!("mirror read failed: {e}"))?;
+    } else if source_size <= 32 * 1024 * 1024 && !src_sample.contains(&b'\n') && src_sample.len() >= 16 {
+        // Whole-file single-blob encoded DB (e.g. entire CSV/JSON stored as one Base64/Hex/URL block)
+        if let Ok(raw_all_s) = std::str::from_utf8(&src_sample) {
+            if src_sample.len() == source_size as usize {
+                if let Cow::Owned(dec) = decode_encoded_text_smart(raw_all_s.trim()) {
+                    if dec != raw_all_s.trim() && dec.contains('\n') {
+                        encoding_override = Some(5);
+                        let key = crate::text::content_hash_hex(format!("{path_str}|{source_size}|{source_mtime}|blob").as_bytes());
+                        let mirror_dir = if cache_dir.is_empty() {
+                            std::env::temp_dir().join("docsift_dec_cache")
+                        } else {
+                            PathBuf::from(cache_dir)
+                        };
+                        let mirror_path = mirror_dir.join(format!("{key}.blob.csv"));
+                        if !mirror_path.exists() {
+                            let _ = fs::create_dir_all(&mirror_dir);
+                            let _ = fs::write(&mirror_path, dec.as_bytes());
+                        }
+                        if let Ok(m_meta) = fs::metadata(&mirror_path) {
+                            active_path_str = mirror_path.to_string_lossy().into_owned();
+                            active_size = m_meta.len();
+                            active_mtime = m_meta
+                                .modified()
+                                .ok()
+                                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0);
+                            let mut fm = File::open(&mirror_path).map_err(|e| format!("blob mirror open failed: {e}"))?;
+                            src_sample = vec![0u8; (active_size.min(131_072)) as usize];
+                            fm.read_exact(&mut src_sample).map_err(|e| format!("blob mirror read failed: {e}"))?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Check disk `.didx` cache
     if !cache_dir.is_empty() {
-        let cp = cache_file_path(cache_dir, path_str, file_size, mtime_secs);
-        if let Some(mut cached) = load_cached_index(&cp, path_str, file_size, mtime_secs) {
-            cached.has_bloom = bloom::has_valid_bloom(cache_dir, path_str, file_size, mtime_secs);
+        let cp = cache_file_path(cache_dir, &active_path_str, active_size, active_mtime);
+        if let Some(mut cached) = load_cached_index(
+            &cp,
+            &active_path_str,
+            path_str,
+            active_size,
+            active_mtime,
+            source_size,
+            source_mtime,
+            encoding_override,
+        ) {
+            cached.has_bloom = bloom::has_valid_bloom(cache_dir, &active_path_str, active_size, active_mtime);
             let arc = Arc::new(cached);
             store().lock().unwrap().insert(path_str.to_string(), Arc::clone(&arc));
             return Ok(arc);
         }
     }
 
-    // Quick sample of first 128 KB
-    let mut f = File::open(path).map_err(|e| format!("open failed: {e}"))?;
-    let mut sample = vec![0u8; (file_size.min(131_072)) as usize];
-    f.read_exact(&mut sample).map_err(|e| format!("read failed: {e}"))?;
-
-    let (delim, is_jsonl, is_win1256, bom_off) = detect_format(path, &sample);
-    let slice = &sample[bom_off as usize..];
+    let (delim, is_jsonl, is_win1256, bom_off) = detect_format(source_path_obj, &src_sample);
+    let slice = &src_sample[bom_off as usize..];
+    let is_encoded_text = sample_has_encoded_cells(slice, delim, is_win1256);
+    let encoding_code = encoding_override.unwrap_or_else(|| {
+        if is_win1256 {
+            1
+        } else if is_encoded_text {
+            4
+        } else {
+            0
+        }
+    });
 
     let mut headers = Vec::new();
     let mut data_start_offset = bom_off;
@@ -619,7 +1509,7 @@ pub fn open_big_file(path_str: &str, cache_dir: &str) -> Result<Arc<BigFileIndex
             initial_rows = slice[nl + 1..].iter().filter(|&&b| b == b'\n').count() as u64;
         } else if !slice.is_empty() {
             headers = parse_csv_row(slice, delim, is_win1256);
-            data_start_offset = file_size;
+            data_start_offset = active_size;
         }
     } else if is_jsonl {
         if let Some(nl) = slice.iter().position(|&b| b == b'\n') {
@@ -637,28 +1527,33 @@ pub fn open_big_file(path_str: &str, cache_dir: &str) -> Result<Arc<BigFileIndex
     }
 
     // Estimate rows initially if file > sample so scrollbar works immediately before full scan finishes
-    let est_rows = if file_size <= sample.len() as u64 {
+    let est_rows = if active_size <= src_sample.len() as u64 {
         initial_rows.max(1)
     } else {
-        let sample_data = (sample.len() as u64).saturating_sub(data_start_offset).max(1);
+        let sample_data = (src_sample.len() as u64).saturating_sub(data_start_offset).max(1);
         let avg_row_bytes = (sample_data / initial_rows.max(1)).max(24);
-        ((file_size.saturating_sub(data_start_offset)) / avg_row_bytes).max(initial_rows)
+        ((active_size.saturating_sub(data_start_offset)) / avg_row_bytes).max(initial_rows)
     };
 
     let idx = Arc::new(BigFileIndex {
-        path: path_str.to_string(),
-        file_size,
-        mtime_secs,
+        path: active_path_str.clone(),
+        source_path: path_str.to_string(),
+        file_size: active_size,
+        mtime_secs: active_mtime,
+        source_size,
+        source_mtime,
         delimiter: delim,
         is_jsonl,
         is_win1256,
+        is_encoded_text,
+        encoding_code,
         headers,
         data_start_offset,
         stride: DEFAULT_STRIDE,
         checkpoints: vec![(0, data_start_offset)],
         total_rows: est_rows,
-        fully_indexed: file_size <= sample.len() as u64,
-        has_bloom: bloom::has_valid_bloom(cache_dir, path_str, file_size, mtime_secs),
+        fully_indexed: active_size <= src_sample.len() as u64,
+        has_bloom: bloom::has_valid_bloom(cache_dir, &active_path_str, active_size, active_mtime),
     });
     store().lock().unwrap().insert(path_str.to_string(), Arc::clone(&idx));
     Ok(idx)
@@ -735,7 +1630,7 @@ pub fn build_all_indexes(
             out.push(idx);
             continue;
         }
-        let finished = build_index_with_progress_base(&idx.path, cache_dir, build_bloom, base_done, base_rows, Some(total_bytes))?;
+        let finished = build_index_with_progress_base(&idx.source_path, cache_dir, build_bloom, base_done, base_rows, Some(total_bytes))?;
         base_done += finished.file_size;
         base_rows += finished.total_rows;
         out.push(finished);
@@ -753,10 +1648,43 @@ pub fn build_sparse_and_bloom(path_str: &str, cache_dir: &str) -> Result<Arc<Big
     build_index_internal(path_str, cache_dir, true)
 }
 
+#[inline]
+fn hash_block_with_decode(
+    data: &[u8],
+    delim: u8,
+    is_win1256: bool,
+    is_encoded_text: bool,
+    bs: &mut [u64; BLOOM_WORDS],
+) {
+    bloom::hash_block_into(data, delim, is_win1256, bs);
+    if is_encoded_text {
+        let mut decoded_buf = String::with_capacity(512);
+        for line in data.split(|&b| b == b'\n') {
+            if line.is_empty() {
+                continue;
+            }
+            for cell in parse_csv_row(line, delim, is_win1256) {
+                if !cell.is_empty() {
+                    decoded_buf.push_str(&cell);
+                    decoded_buf.push(' ');
+                }
+            }
+            if decoded_buf.len() >= 16_384 {
+                bloom::hash_decoded_str_into(&decoded_buf, 0, bs);
+                decoded_buf.clear();
+            }
+        }
+        if !decoded_buf.is_empty() {
+            bloom::hash_decoded_str_into(&decoded_buf, 0, bs);
+        }
+    }
+}
+
 fn flush_bloom_batch(
     raw_batch: &mut Vec<Vec<u8>>,
     delim: u8,
     is_win1256: bool,
+    is_encoded_text: bool,
     seg_bitsets: &mut Vec<BlockBitset>,
     bloom_file: &mut File,
 ) -> Result<(), String> {
@@ -779,7 +1707,8 @@ fn flush_bloom_batch(
                 if idx >= n {
                     break;
                 }
-                let bs = bloom::hash_block_bytes(&batch[idx], delim, is_win1256);
+                let mut bs = bloom::empty_bitset();
+                hash_block_with_decode(&batch[idx], delim, is_win1256, is_encoded_text, &mut bs);
                 results.lock().unwrap()[idx] = Some(bs);
             });
         }
@@ -1032,7 +1961,7 @@ fn build_index_parallel_fast(
                                             [b_id * BLOOM_WORDS..(b_id + 1) * BLOOM_WORDS])
                                             .try_into()
                                             .unwrap();
-                                        bloom::hash_block_into(&carry, base.delimiter, base.is_win1256, dst);
+                                        hash_block_with_decode(&carry, base.delimiter, base.is_win1256, base.is_encoded_text, dst);
                                     }
                                 }
                                 carry.clear();
@@ -1054,7 +1983,7 @@ fn build_index_parallel_fast(
                                                 [b_id * BLOOM_WORDS..(b_id + 1) * BLOOM_WORDS])
                                                 .try_into()
                                                 .unwrap();
-                                            bloom::hash_block_into(&carry, base.delimiter, base.is_win1256, dst);
+                                            hash_block_with_decode(&carry, base.delimiter, base.is_win1256, base.is_encoded_text, dst);
                                         }
                                     }
                                     w_rows += 1;
@@ -1089,10 +2018,11 @@ fn build_index_parallel_fast(
                                                 [b_id * BLOOM_WORDS..(b_id + 1) * BLOOM_WORDS])
                                                 .try_into()
                                                 .unwrap();
-                                            bloom::hash_block_into(
+                                            hash_block_with_decode(
                                                 &chunk[blk_run_start..line_end_abs_in_chunk],
                                                 base.delimiter,
                                                 base.is_win1256,
+                                                base.is_encoded_text,
                                                 dst,
                                             );
                                         }
@@ -1115,10 +2045,11 @@ fn build_index_parallel_fast(
                                                         [b_id * BLOOM_WORDS..(b_id + 1) * BLOOM_WORDS])
                                                         .try_into()
                                                         .unwrap();
-                                                    bloom::hash_block_into(
+                                                    hash_block_with_decode(
                                                         &chunk[blk_run_start..scan_len],
                                                         base.delimiter,
                                                         base.is_win1256,
+                                                        base.is_encoded_text,
                                                         dst,
                                                     );
                                                 }
@@ -1136,10 +2067,11 @@ fn build_index_parallel_fast(
                                                         [b_id * BLOOM_WORDS..(b_id + 1) * BLOOM_WORDS])
                                                         .try_into()
                                                         .unwrap();
-                                                    bloom::hash_block_into(
+                                                    hash_block_with_decode(
                                                         &chunk[blk_run_start..rem_start],
                                                         base.delimiter,
                                                         base.is_win1256,
+                                                        base.is_encoded_text,
                                                         dst,
                                                     );
                                                 }
@@ -1161,10 +2093,11 @@ fn build_index_parallel_fast(
                                         [b_id * BLOOM_WORDS..(b_id + 1) * BLOOM_WORDS])
                                         .try_into()
                                         .unwrap();
-                                    bloom::hash_block_into(
+                                    hash_block_with_decode(
                                         &chunk[blk_run_start..scan_len],
                                         base.delimiter,
                                         base.is_win1256,
+                                        base.is_encoded_text,
                                         dst,
                                     );
                                 }
@@ -1246,11 +2179,16 @@ fn build_index_parallel_fast(
 
     let finished = BigFileIndex {
         path: base.path.clone(),
+        source_path: base.source_path.clone(),
         file_size: base.file_size,
         mtime_secs: base.mtime_secs,
+        source_size: base.source_size,
+        source_mtime: base.source_mtime,
         delimiter: base.delimiter,
         is_jsonl: base.is_jsonl,
         is_win1256: base.is_win1256,
+        is_encoded_text: base.is_encoded_text,
+        encoding_code: base.encoding_code,
         headers: base.headers.clone(),
         data_start_offset: base.data_start_offset,
         stride: base.stride,
@@ -1264,7 +2202,7 @@ fn build_index_parallel_fast(
         save_cached_index(&cp, &finished);
     }
     let arc = Arc::new(finished);
-    store().lock().unwrap().insert(base.path.clone(), Arc::clone(&arc));
+    store().lock().unwrap().insert(base.source_path.clone(), Arc::clone(&arc));
     Ok(Some(arc))
 }
 
@@ -1306,7 +2244,7 @@ fn build_index_with_progress_base(
         }
     }
 
-    let mut f = File::open(path_str).map_err(|e| format!("open failed: {e}"))?;
+    let mut f = File::open(&base.path).map_err(|e| format!("open failed: {e}"))?;
     f.seek(SeekFrom::Start(base.data_start_offset))
         .map_err(|e| format!("seek failed: {e}"))?;
 
@@ -1381,6 +2319,7 @@ fn build_index_with_progress_base(
                                 &mut raw_batch,
                                 base.delimiter,
                                 base.is_win1256,
+                                base.is_encoded_text,
                                 &mut seg_bitsets,
                                 bf,
                             )?;
@@ -1401,6 +2340,7 @@ fn build_index_with_progress_base(
                                     &mut raw_batch,
                                     base.delimiter,
                                     base.is_win1256,
+                                    base.is_encoded_text,
                                     &mut seg_bitsets,
                                     bf,
                                 )?;
@@ -1411,6 +2351,7 @@ fn build_index_with_progress_base(
                                 &mut raw_batch,
                                 base.delimiter,
                                 base.is_win1256,
+                                base.is_encoded_text,
                                 &mut seg_bitsets,
                                 bf,
                             )?;
@@ -1433,6 +2374,7 @@ fn build_index_with_progress_base(
                                     &mut raw_batch,
                                     base.delimiter,
                                     base.is_win1256,
+                                    base.is_encoded_text,
                                     &mut seg_bitsets,
                                     bf,
                                 )?;
@@ -1443,6 +2385,7 @@ fn build_index_with_progress_base(
                                 &mut raw_batch,
                                 base.delimiter,
                                 base.is_win1256,
+                                base.is_encoded_text,
                                 &mut seg_bitsets,
                                 bf,
                             )?;
@@ -1518,6 +2461,7 @@ fn build_index_with_progress_base(
                     &mut raw_batch,
                     base.delimiter,
                     base.is_win1256,
+                    base.is_encoded_text,
                     &mut seg_bitsets,
                     &mut bf,
                 )?;
@@ -1527,6 +2471,7 @@ fn build_index_with_progress_base(
             &mut raw_batch,
             base.delimiter,
             base.is_win1256,
+            base.is_encoded_text,
             &mut seg_bitsets,
             &mut bf,
         )?;
@@ -1546,11 +2491,16 @@ fn build_index_with_progress_base(
 
     let finished = BigFileIndex {
         path: base.path.clone(),
+        source_path: base.source_path.clone(),
         file_size: base.file_size,
         mtime_secs: base.mtime_secs,
+        source_size: base.source_size,
+        source_mtime: base.source_mtime,
         delimiter: base.delimiter,
         is_jsonl: base.is_jsonl,
         is_win1256: base.is_win1256,
+        is_encoded_text: base.is_encoded_text,
+        encoding_code: base.encoding_code,
         headers: base.headers.clone(),
         data_start_offset: base.data_start_offset,
         stride: base.stride,
@@ -1566,7 +2516,7 @@ fn build_index_with_progress_base(
     }
 
     let arc = Arc::new(finished);
-    store().lock().unwrap().insert(path_str.to_string(), Arc::clone(&arc));
+    store().lock().unwrap().insert(base.source_path.clone(), Arc::clone(&arc));
     Ok(arc)
 }
 
@@ -1584,7 +2534,7 @@ pub fn read_big_rows(path_str: &str, start_row: u64, count: usize) -> Result<Vec
 
     let (mut cur_row, seek_off) = lookup_cp_by_row(&idx, start_row);
 
-    let mut f = File::open(path_str).map_err(|e| format!("open failed: {e}"))?;
+    let mut f = File::open(&idx.path).map_err(|e| format!("open failed: {e}"))?;
     f.seek(SeekFrom::Start(seek_off))
         .map_err(|e| format!("seek failed: {e}"))?;
 
@@ -1900,6 +2850,111 @@ pub fn apply_big_edits(
     let _ = fs::remove_file(&bak_path);
 
     Ok(resolved.len() as u64)
+}
+
+/// Export an entire encoded/legacy Big-Data file into a clean, readable UTF-8 (with BOM) CSV/TSV/JSONL file.
+pub fn export_decoded_utf8(path_str: &str, cache_dir: &str, out_path: &str) -> Result<u64, String> {
+    let idx = open_big_file(path_str, cache_dir)?;
+    let mut src = File::open(&idx.path).map_err(|e| format!("open failed: {e}"))?;
+    let mut dst = File::create(out_path).map_err(|e| format!("create output failed: {e}"))?;
+    dst.write_all(&[0xEF, 0xBB, 0xBF]).map_err(|e| format!("write failed: {e}"))?;
+
+    if idx.delimiter != 0 {
+        let d_char = idx.delimiter as char;
+        let mut hdr_line = String::new();
+        for (i, h) in idx.headers.iter().enumerate() {
+            if i > 0 {
+                hdr_line.push(d_char);
+            }
+            if h.contains(d_char) || h.contains('"') || h.contains('\n') {
+                hdr_line.push('"');
+                hdr_line.push_str(&h.replace('"', "\"\""));
+                hdr_line.push('"');
+            } else {
+                hdr_line.push_str(h);
+            }
+        }
+        hdr_line.push_str("\r\n");
+        dst.write_all(hdr_line.as_bytes()).map_err(|e| format!("write failed: {e}"))?;
+    }
+
+    src.seek(SeekFrom::Start(idx.data_start_offset))
+        .map_err(|e| format!("seek failed: {e}"))?;
+    let mut buf = vec![0u8; 4 * 1024 * 1024];
+    let mut carry = Vec::<u8>::with_capacity(4096);
+    let mut out_chunk = String::with_capacity(4 * 1024 * 1024);
+    let mut rows_written = 0u64;
+    let check_quotes = idx.delimiter != 0;
+    let mut in_quotes = false;
+
+    let write_decoded_line = |line_bytes: &[u8], out_s: &mut String, idx: &BigFileIndex| {
+        if idx.is_jsonl || idx.delimiter == 0 {
+            out_s.push_str(&decode_bytes_smart(line_bytes, idx.is_win1256));
+            out_s.push_str("\r\n");
+        } else {
+            let cells = parse_csv_row(line_bytes, idx.delimiter, idx.is_win1256);
+            let d_char = idx.delimiter as char;
+            for (i, c) in cells.iter().enumerate() {
+                if i > 0 {
+                    out_s.push(d_char);
+                }
+                if c.contains(d_char) || c.contains('"') || c.contains('\n') || c.contains('\r') {
+                    out_s.push('"');
+                    out_s.push_str(&c.replace('"', "\"\""));
+                    out_s.push('"');
+                } else {
+                    out_s.push_str(c);
+                }
+            }
+            out_s.push_str("\r\n");
+        }
+    };
+
+    loop {
+        let n = src.read(&mut buf).map_err(|e| format!("read failed: {e}"))?;
+        if n == 0 {
+            if !carry.is_empty() {
+                write_decoded_line(&carry, &mut out_chunk, &idx);
+                rows_written += 1;
+            }
+            if !out_chunk.is_empty() {
+                dst.write_all(out_chunk.as_bytes()).map_err(|e| format!("write failed: {e}"))?;
+                out_chunk.clear();
+            }
+            break;
+        }
+        let slice = &buf[..n];
+        let mut line_start = 0usize;
+        for (i, &b) in slice.iter().enumerate() {
+            if check_quotes && b == b'"' {
+                in_quotes = !in_quotes;
+            } else if b == b'\n' && !in_quotes {
+                let lb = if carry.is_empty() {
+                    &slice[line_start..i]
+                } else {
+                    carry.extend_from_slice(&slice[line_start..i]);
+                    carry.as_slice()
+                };
+                if !lb.is_empty() {
+                    write_decoded_line(lb, &mut out_chunk, &idx);
+                    rows_written += 1;
+                }
+                if !carry.is_empty() {
+                    carry.clear();
+                }
+                line_start = i + 1;
+                if out_chunk.len() >= 2 * 1024 * 1024 {
+                    dst.write_all(out_chunk.as_bytes()).map_err(|e| format!("write failed: {e}"))?;
+                    out_chunk.clear();
+                }
+            }
+        }
+        if line_start < n {
+            carry.extend_from_slice(&slice[line_start..]);
+        }
+    }
+    dst.flush().map_err(|e| format!("flush failed: {e}"))?;
+    Ok(rows_written)
 }
 
 fn format_row_cells(line_bytes: &[u8], idx: &BigFileIndex) -> Vec<String> {
@@ -2576,13 +3631,14 @@ fn line_matches_atoms(
     line_bytes: &[u8],
     delim: u8,
     is_win1256: bool,
+    is_encoded_text: bool,
     branches: &[Vec<SearchAtom>],
     case_sensitive: bool,
     whole_word: bool,
     scratch: &mut SearchScratch,
 ) -> Option<Vec<String>> {
-    // 1. Ultra-fast zero-alloc raw-byte prefilter per OR-branch (UTF-8 files)
-    let can_utf8_prefilter = !is_win1256;
+    // 1. Ultra-fast zero-alloc raw-byte prefilter per OR-branch (un-encoded UTF-8 files)
+    let can_utf8_prefilter = !is_win1256 && !is_encoded_text;
     let mut any_branch_possible = !can_utf8_prefilter;
     let mut line_checked_utf8_digits: Option<bool> = None;
 
@@ -2641,8 +3697,8 @@ fn line_matches_atoms(
         return None;
     }
 
-    // 2. Zero-alloc column / line normalized precheck on unquoted UTF-8 CSV lines
-    if !is_win1256 && delim != 0 && !line_bytes.contains(&b'"') {
+    // 2. Zero-alloc column / line normalized precheck on unquoted plain UTF-8 CSV lines
+    if !is_win1256 && !is_encoded_text && delim != 0 && !line_bytes.contains(&b'"') {
         if let Ok(line_str) = std::str::from_utf8(line_bytes) {
             let has_non_term = branches.iter().any(|b| {
                 b.iter().any(|a| !matches!(a, SearchAtom::Term { .. }))
@@ -3000,7 +4056,7 @@ fn execute_chunk_list(
         .iter()
         .enumerate()
         .map(|(f_idx, branches)| {
-            if indexes[f_idx].is_win1256 {
+            if indexes[f_idx].is_win1256 || indexes[f_idx].is_encoded_text {
                 None
             } else {
                 build_jump_anchors(branches)
@@ -3164,6 +4220,7 @@ fn execute_chunk_list(
                                     line_bytes,
                                     idx.delimiter,
                                     idx.is_win1256,
+                                    idx.is_encoded_text,
                                     branches,
                                     case_sensitive,
                                     whole_word,
@@ -3257,6 +4314,7 @@ fn execute_chunk_list(
                                     line_bytes,
                                     idx.delimiter,
                                     idx.is_win1256,
+                                    idx.is_encoded_text,
                                     branches,
                                     case_sensitive,
                                     whole_word,
@@ -3774,6 +4832,89 @@ mod tests {
         let reopened = open_big_files_batch(&paths, &c_str);
         assert!(reopened[0].1.as_ref().unwrap().has_bloom);
         assert_eq!(reopened[0].1.as_ref().unwrap().total_rows, 12000);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_v081_encoded_databases_decode_and_search() {
+        let _guard = TEST_SEARCH_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join("docsift_v081_encode_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let c_str = dir.to_string_lossy().into_owned();
+
+        // 1) Unit decode & false-positive checks
+        assert_eq!(decode_encoded_text_smart("ØªÙ‡Ø±Ø§Ù†").as_ref(), "تهران"); // Win1252 Mojibake
+        assert_eq!(decode_encoded_text_smart("طھظ‡ط±ط§ظ†").as_ref(), "تهران"); // Win1256 Mojibake
+        assert_eq!(decode_encoded_text_smart(r"\u062a\u0647\u0631\u0627\u0646").as_ref(), "تهران");
+        assert_eq!(decode_encoded_text_smart("%D8%AA%D9%87%D8%B1%D8%A7%D9%86").as_ref(), "تهران");
+        assert_eq!(decode_encoded_text_smart("&#1578;&#1607;&#1585;&#1575;&#1606;").as_ref(), "تهران");
+        assert_eq!(decode_encoded_text_smart("0xD8AAD987D8B1D8A7D986").as_ref(), "تهران");
+        assert_eq!(decode_encoded_text_smart("2KrZh9ix2KfZhg==").as_ref(), "تهران"); // Base64 UTF-8
+        assert_eq!(decode_encoded_text_smart("SGVsbG8gd29ybGQ=").as_ref(), "Hello world");
+        // False-positive protection: normal IDs, words, card track, MD5 hex remain untouched
+        assert_eq!(decode_encoded_text_smart("Password").as_ref(), "Password");
+        assert_eq!(decode_encoded_text_smart("Tehran12").as_ref(), "Tehran12");
+        assert_eq!(decode_encoded_text_smart("%B60379911").as_ref(), "%B60379911");
+        assert_eq!(
+            decode_encoded_text_smart("e99a18c428cb38d5f260853678922e03").as_ref(),
+            "e99a18c428cb38d5f260853678922e03"
+        );
+
+        // 2) UTF-16LE CSV with BOM
+        let u16_path = dir.join("utf16_db.csv");
+        let u16_text = "ID,NAME,CITY\r\n1,علی کریمی,تهران\r\n2,سارا احمدی,شیراز\r\n";
+        let mut u16_bytes = vec![0xFFu8, 0xFEu8];
+        for unit in u16_text.encode_utf16() {
+            u16_bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        fs::write(&u16_path, &u16_bytes).unwrap();
+        let u16_str = u16_path.to_string_lossy().into_owned();
+        let u16_idx = open_big_file(&u16_str, &c_str).unwrap();
+        assert_eq!(u16_idx.encoding_code, 2);
+        let u16_rows = read_big_rows(&u16_str, 0, 5).unwrap();
+        assert_eq!(u16_rows[0].1, vec!["1", "علی کریمی", "تهران"]);
+        let (u16_hits, _) = search_big_files(&[u16_str.clone()], &c_str, "شیراز OR تهران", "", false, false, false, 50).unwrap();
+        assert_eq!(u16_hits.len(), 2);
+
+        // 3) Encoded CSV (Mojibake + Base64 + \uXXXX + %XX + Hex) + export_decoded_utf8
+        let enc_path = dir.join("encoded_db.csv");
+        let enc_csv = "ID,NAME,CITY,TOKEN\n\
+            1,Ø¹Ù„ÛŒ,2KrZh9ix2KfZhg==,Password\n\
+            2,\\u0633\\u0627\\u0631\\u0627,%D8%B4%DB%8C%D8%B1%D8%A7%D8%B2,0xD8A7D8B5D981D987D8A7D986\n";
+        fs::write(&enc_path, enc_csv.as_bytes()).unwrap();
+        let enc_str = enc_path.to_string_lossy().into_owned();
+        let built_enc = build_sparse_and_bloom(&enc_str, &c_str).unwrap();
+        assert!(built_enc.is_encoded_text);
+        assert_eq!(built_enc.encoding_code, 4);
+
+        let enc_rows = read_big_rows(&enc_str, 0, 5).unwrap();
+        assert_eq!(enc_rows[0].1, vec!["1", "علی", "تهران", "Password"]);
+        assert_eq!(enc_rows[1].1, vec!["2", "سارا", "شیراز", "اصفهان"]);
+
+        // Search decoded Persian words natively across Bloom + scanner!
+        let (h_tehran, _) = search_big_files(&[enc_str.clone()], &c_str, "تهران", "", false, false, false, 50).unwrap();
+        assert_eq!(h_tehran.len(), 1);
+        assert_eq!(h_tehran[0].cells[1], "علی");
+
+        let (h_shiraz, _) = search_big_files(&[enc_str.clone()], &c_str, "شیراز", "", false, false, false, 50).unwrap();
+        assert_eq!(h_shiraz.len(), 1);
+        assert_eq!(h_shiraz[0].cells[1], "سارا");
+
+        // Export decoded UTF-8 copy
+        let exported = dir.join("clean_out.csv");
+        let n_exp = export_decoded_utf8(&enc_str, &c_str, &exported.to_string_lossy()).unwrap();
+        assert_eq!(n_exp, 2);
+        let exported_txt = fs::read_to_string(&exported).unwrap();
+        assert!(exported_txt.contains("علی"));
+        assert!(exported_txt.contains("تهران"));
+        assert!(exported_txt.contains("اصفهان"));
+
+        // 4) UTF-8 buffer boundary trim check (splitting a 2-byte UTF-8 char must NOT flip to Win-1256!)
+        let mut split_buf = "تست".as_bytes().repeat(50);
+        split_buf.pop(); // leave dangling 0xD8 lead byte at boundary
+        assert!(!classify_utf8_vs_win1256(&split_buf));
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -20,9 +20,9 @@ if not token:
     sys.exit(1)
 
 repo = "AmirWise/Docsift"
-tag = "v0.8.0"
+tag = "v0.8.1"
 
-body = """# Docsift v0.8.0 — 3x Faster Lock-Free Parallel Indexing, SWAR Jump & Zero-IO Search Core
+body = """# Docsift v0.8.1 — Auto-Decoding Engine & Recursive Subfolder Databases
 
 [English](#english) | [فارسی](#fa)
 
@@ -31,45 +31,47 @@ body = """# Docsift v0.8.0 — 3x Faster Lock-Free Parallel Indexing, SWAR Jump 
 <a name="english"></a>
 ## 🚀 English
 
-**Docsift v0.8.0** revolutionizes big-database loading and search speed inside the native **Rust core** (`docsift_core` v0.8.0): adding lock-free multi-core parallel segment hashing, compile-time Persian UTF-8 lookup tables, parallel batch database loading, persistent worker file handles, Whole-Chunk SWAR Jump-to-Match, and zero-IO SWAR row numbering.
+**Docsift v0.8.1** adds **automatic multi-layer database decoding** inside the native **Rust core** (`docsift_core` v0.8.1) and **full recursive subfolder discovery** (plus built-in `.xlsx`, `.sqlite`/`.db`, and `.gz` DB container loading):
 
-### ⚡ Verified Benchmarks on 15.62 GiB / 168.3M Rows (9 Real CSVs)
+### ⚡ What's New in v0.8.1
 
-- **Parallel Batch Folder Open (`docsift_big_open_batch`)**: **1.59 ms** across all 9 CSVs (15.62 GiB / 168.3M rows), non-blocking in background Qt workers
-- **3.0x Faster Bloom + Sparse Indexing (`build_index_parallel_fast` + `PERSIAN_U06XX_LUT`)**: **2.54s (824.2 MB/s)** on a 2.05 GiB / 10.36M-row CSV (down from 7.66s / 287 MB/s in v0.7.5!)
-- **Millisecond Multi-GB Search Across ALL 15.62 GiB**:
-  - Exact mobile query: **50.7 ms** (99.77% blocks skipped)
-  - National ID query: **767.1 ms** (94.79% blocks skipped)
-  - Common city (`تهران`, 5,000 rows): **1.19s** via Zero-IO Mycroft SWAR row accumulation + persistent worker file handles + Whole-Chunk SWAR Jump
-  - Tuned SQLite FTS5 `cache_size` (128 MB) and `mmap_size` (512 MB) for document search
+- **Automatic Decoding of Encoded / Corrupted Databases**:
+  - **Mojibake Auto-Repair**: Fixes double-encoded UTF-8 (`ØªÙ‡Ø±Ø§Ù†` Latin1/Win-1252 and Iranian Win-1256 `طھظ‡ط±ط§ظ†`) transparently across table browsing, Block-Bloom indexing, search, and export
+  - **UTF-16LE / UTF-16BE Auto-Transcoding**: Streaming Rust converter creates fast UTF-8 mirrors cached by size & mtime
+  - **Escapes, Hex & Base64**: Automatically decodes `\uXXXX` escapes, UTF-8 `%D8%...` URL strings, HTML entities (`&#1578;`), `0x...` hex blobs, and UTF-8/Win-1256 Base64 payloads with zero false positives on normal IDs/passwords/hashes, plus right-click **Save Decoded UTF-8 Copy…**
+  - Fixed trailing incomplete UTF-8 byte boundary splits in `detect_format`
+- **Recursive Nested Folder Support + Excel / SQLite / GZip DBs**:
+  - Selecting a root folder recursively collects **all nested subfolders** off the UI thread (`collect_bigdata_files`), displaying `subfolder/file` hierarchy labels cleanly
+  - Zero-dependency extractors for **`.xlsx`**, **`.db` / `.sqlite` / `.sqlite3`**, and **`.gz`** compressed DBs alongside CSV/TSV/JSONL/Log/SQL
 
 ### 📦 Downloads for Windows (64-bit)
 
 | File | Type | Description |
 |---|---|---|
-| **`Docsift-0.8.0-Setup.exe`** | **Installer (Recommended)** | Standard Windows wizard installer with Desktop shortcut and uninstaller |
-| **`Docsift-0.8.0-portable.zip`** | **Portable** | Standalone zero-install archive. Extract and run `Docsift.exe` |
+| **`Docsift-0.8.1-Setup.exe`** | **Installer (Recommended)** | Standard Windows wizard installer with Desktop shortcut and uninstaller |
+| **`Docsift-0.8.1-portable.zip`** | **Portable** | Standalone zero-install archive. Extract and run `Docsift.exe` |
 
 ---
 
 <a name="fa"></a>
 ## 🇮🇷 فارسی
 
-نسخه **Docsift v0.8.0** یک جهش بزرگ در سرعت بارگذاری و جستجوی دیتابیس‌های چندگیگابایتی با ارتقای عمیق **هسته تمام‌بومی Rust** (`docsift_core` v0.8.0) است: ایندکس‌گذاری چندرشته‌ای بدون قفل (Lock-Free)، جدول سریع حروف فارسی در زمان کامپایل، بازکردن موازی کل پوشه دیتابیس، پرش مستقیم SWAR در بافر ۸ مگابایتی و محاسبه شماره ردیف بدون I/O اضافی.
+نسخه **Docsift v0.8.1** دو قابلیت مهم را به هسته بومی Rust و بخش دیتابیس‌های حجیم اضافه کرده است: **دیکد خودکار دیتابیس‌های اینکدشده و ناخوانا** و **بارگذاری کامل فولدرهای تودرتو (زیرپوشه‌ها)**.
 
-### ✨ دستاوردهای تاییدشده روی ۱۵.۶۲ گیگابایت داده (۹ فایل CSV، ۱۶۸.۳ میلیون ردیف)
+### ✨ ویژگی‌های جدید نسخه 0.8.1
 
-- **بازکردن لحظه‌ای کل دیتابیس‌ها (`docsift_big_open_batch`)**: تمام ۹ فایل (۱۵.۶۲ گیگابایت) در **۱.۵۹ میلی‌ثانیه** در پس‌زمینه باز می‌شوند
-- **ساخت ایندکس ۳ برابر سریع‌تر (`build_index_parallel_fast` + `PERSIAN_U06XX_LUT`)**: فایل ۲.۰۵ گیگابایتی (۱۰.۳۶ میلیون ردیف) در **۲.۵۴ ثانیه با سرعت ۸۲۴ MB/s** (در مقایسه با ۷.۶۶ ثانیه در نسخه قبل!)
-- **جستجوی هم‌زمان روی کل ۱۵.۶۲ گیگابایت (۱۶۸ میلیون ردیف)**:
-  - جستجوی شماره موبایل: **۵۰.۷ میلی‌ثانیه** (رد کردن ۹۹.۷۷٪ بلوک‌ها)
-  - جستجوی کدملی: **۷۶۷.۱ میلی‌ثانیه** (رد کردن ۹۴.۷۹٪ بلوک‌ها)
-  - جستجوی پرتکرار («تهران» با ۵۰۰۰ نتیجه): **۱.۱۹ ثانیه** با نگهداری Handle فایل، پرش SWAR و شمارش سطر ۳۲ بایتی بدون خواندن مجدد دیسک
+- **دیکد خودکار دیتابیس‌های اینکدشده و به‌هم‌ریخته**:
+  - تعمیر خودکار **Mojibake** (`ØªÙ‡Ø±Ø§Ù†` و `طھظ‡ط±ط§ظ†`) در جدول، ایندکس Bloom و جستجو
+  - تشخیص و تبدیل خودکار فایل‌های **UTF-16LE / UTF-16BE** و **Windows-1256**
+  - دیکد خودکار **Base64**، **Hex (`0x...`)**، **`\uXXXX`**، **URL (`%D8%...`)** و **HTML Entities** بدون تداخل با رمزها یا کدهای عادی + امکان ذخیره خروجی تمیز **UTF-8** با کلیک راست
+- **پشتیبانی کامل از فولدرهای تودرتو + اکسل، SQLite و GZip**:
+  - با باز کردن پوشه اصلی، تمام دیتابیس‌های داخل **تمام زیرفولدرها** به‌صورت خودکار و با نمایش مسیر زیرفولدر بارگذاری می‌شوند
+  - پشتیبانی داخلی از فایل‌های **`.xlsx`**، **`.db` / `.sqlite`** و **`.gz`** در کنار CSV/TSV/JSONL/Log/SQL
 
 ### 📦 فایل‌های دانلودی ویندوز (۶۴ بیتی)
 
-- **`Docsift-0.8.0-Setup.exe` (پیشنهادی):** فایل نصب‌کننده استاندارد ویندوز.
-- **`Docsift-0.8.0-portable.zip`:** نسخه پرتابل و بدون نیاز به نصب.
+- **`Docsift-0.8.1-Setup.exe` (پیشنهادی):** فایل نصب‌کننده استاندارد ویندوز.
+- **`Docsift-0.8.1-portable.zip`:** نسخه پرتابل و بدون نیاز به نصب.
 """
 
 
@@ -78,7 +80,7 @@ def create_or_update_release():
     payload = {
         "tag_name": tag,
         "target_commitish": "main",
-        "name": "Docsift v0.8.0 — 3x Faster Lock-Free Rust Indexer, SWAR Jump & Zero-IO BigData Search",
+        "name": "Docsift v0.8.1 — Auto-Decoding Engine & Recursive Subfolder Databases",
         "body": body,
         "draft": False,
         "prerelease": False,
@@ -193,13 +195,13 @@ if __name__ == "__main__":
     rel_id, _upload_base, assets = create_or_update_release()
     upload_asset(
         rel_id,
-        "dist_installer/Docsift-0.8.0-Setup.exe",
+        "dist_installer/Docsift-0.8.1-Setup.exe",
         "application/vnd.microsoft.portable-executable",
         assets,
     )
     upload_asset(
         rel_id,
-        "dist_installer/Docsift-0.8.0-portable.zip",
+        "dist_installer/Docsift-0.8.1-portable.zip",
         "application/zip",
         assets,
     )

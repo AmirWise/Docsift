@@ -648,8 +648,22 @@ pub extern "C" fn docsift_big_index_progress() -> RustBuf {
     RustBuf::from_vec(out)
 }
 
+fn write_big_meta(out: &mut Vec<u8>, idx: &bigdata::BigFileIndex) {
+    write_u64(out, idx.file_size);
+    write_u64(out, idx.total_rows);
+    out.push(idx.delimiter);
+    out.push(u8::from(idx.is_jsonl));
+    out.push(u8::from(idx.fully_indexed));
+    out.push(u8::from(idx.has_bloom));
+    out.push(idx.encoding_code);
+    write_u32(out, idx.headers.len() as u32);
+    for h in &idx.headers {
+        write_str(out, h);
+    }
+}
+
 /// Input packed: str path, str cache_dir, u8 build_mode (0=quick open, 1=sparse index, 2=sparse + bloom fast index)
-/// Output packed: u8 ok, if ok: [u64 file_size, u64 total_rows, u8 delim, u8 is_jsonl, u8 fully_indexed, u8 has_bloom, u32 n_headers, [str]] else [str err]
+/// Output packed: u8 ok, if ok: [u64 file_size, u64 total_rows, u8 delim, u8 is_jsonl, u8 fully_indexed, u8 has_bloom, u8 encoding_code, u32 n_headers, [str]] else [str err]
 #[no_mangle]
 pub unsafe extern "C" fn docsift_big_open(ptr: *const u8, len: usize) -> RustBuf {
     let buf = if ptr.is_null() || len == 0 { &[] } else { slice::from_raw_parts(ptr, len) };
@@ -668,16 +682,7 @@ pub unsafe extern "C" fn docsift_big_open(ptr: *const u8, len: usize) -> RustBuf
     match res {
         Ok(idx) => {
             out.push(1);
-            write_u64(&mut out, idx.file_size);
-            write_u64(&mut out, idx.total_rows);
-            out.push(idx.delimiter);
-            out.push(u8::from(idx.is_jsonl));
-            out.push(u8::from(idx.fully_indexed));
-            out.push(u8::from(idx.has_bloom));
-            write_u32(&mut out, idx.headers.len() as u32);
-            for h in &idx.headers {
-                write_str(&mut out, h);
-            }
+            write_big_meta(&mut out, &idx);
         }
         Err(err) => {
             out.push(0);
@@ -688,8 +693,6 @@ pub unsafe extern "C" fn docsift_big_open(ptr: *const u8, len: usize) -> RustBuf
 }
 
 /// Parallel batch open of multiple massive files (headers/samples + `.didx`/`.dblm` checks).
-/// Input packed: u32 n_paths, [str path], str cache_dir
-/// Output packed: u32 n_results, [u8 ok, if ok: [u64 file_size, u64 total_rows, u8 delim, u8 is_jsonl, u8 fully_indexed, u8 has_bloom, u32 n_headers, [str]] else [str err]]
 #[no_mangle]
 pub unsafe extern "C" fn docsift_big_open_batch(ptr: *const u8, len: usize) -> RustBuf {
     let buf = if ptr.is_null() || len == 0 { &[] } else { slice::from_raw_parts(ptr, len) };
@@ -710,16 +713,7 @@ pub unsafe extern "C" fn docsift_big_open_batch(ptr: *const u8, len: usize) -> R
         match res {
             Ok(idx) => {
                 out.push(1);
-                write_u64(&mut out, idx.file_size);
-                write_u64(&mut out, idx.total_rows);
-                out.push(idx.delimiter);
-                out.push(u8::from(idx.is_jsonl));
-                out.push(u8::from(idx.fully_indexed));
-                out.push(u8::from(idx.has_bloom));
-                write_u32(&mut out, idx.headers.len() as u32);
-                for h in &idx.headers {
-                    write_str(&mut out, h);
-                }
+                write_big_meta(&mut out, &idx);
             }
             Err(err) => {
                 out.push(0);
@@ -730,9 +724,7 @@ pub unsafe extern "C" fn docsift_big_open_batch(ptr: *const u8, len: usize) -> R
     RustBuf::from_vec(out)
 }
 
-/// Build Sparse + Block-Bloom fast indexes across multiple massive files sequentially/parallel in Rust.
-/// Input packed: u32 n_paths, [str path], str cache_dir, u8 build_bloom
-/// Output packed: u8 ok, if ok: [u32 n_results, [u64 file_size, u64 total_rows, u8 delim, u8 is_jsonl, u8 fully_indexed, u8 has_bloom, u32 n_headers, [str]]] else [str err]
+/// Build Sparse + Block-Bloom fast indexes across multiple massive files in Rust.
 #[no_mangle]
 pub unsafe extern "C" fn docsift_big_build_all(ptr: *const u8, len: usize) -> RustBuf {
     let buf = if ptr.is_null() || len == 0 { &[] } else { slice::from_raw_parts(ptr, len) };
@@ -753,17 +745,32 @@ pub unsafe extern "C" fn docsift_big_build_all(ptr: *const u8, len: usize) -> Ru
             out.push(1);
             write_u32(&mut out, list.len() as u32);
             for idx in list {
-                write_u64(&mut out, idx.file_size);
-                write_u64(&mut out, idx.total_rows);
-                out.push(idx.delimiter);
-                out.push(u8::from(idx.is_jsonl));
-                out.push(u8::from(idx.fully_indexed));
-                out.push(u8::from(idx.has_bloom));
-                write_u32(&mut out, idx.headers.len() as u32);
-                for h in &idx.headers {
-                    write_str(&mut out, h);
-                }
+                write_big_meta(&mut out, &idx);
             }
+        }
+        Err(err) => {
+            out.push(0);
+            write_str(&mut out, &err);
+        }
+    }
+    RustBuf::from_vec(out)
+}
+
+/// Export an encoded/legacy Big-Data file into a clean readable UTF-8 (BOM) CSV/TSV/JSONL file.
+/// Input packed: str path, str cache_dir, str out_path
+/// Output packed: u8 ok, if ok: [u64 rows_written] else [str err]
+#[no_mangle]
+pub unsafe extern "C" fn docsift_big_export_decoded(ptr: *const u8, len: usize) -> RustBuf {
+    let buf = if ptr.is_null() || len == 0 { &[] } else { slice::from_raw_parts(ptr, len) };
+    let mut off = 0usize;
+    let path = read_packed_str(buf, &mut off).unwrap_or("");
+    let cache_dir = read_packed_str(buf, &mut off).unwrap_or("");
+    let out_path = read_packed_str(buf, &mut off).unwrap_or("");
+    let mut out = Vec::with_capacity(32);
+    match bigdata::export_decoded_utf8(path, cache_dir, out_path) {
+        Ok(rows) => {
+            out.push(1);
+            write_u64(&mut out, rows);
         }
         Err(err) => {
             out.push(0);
