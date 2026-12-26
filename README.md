@@ -4,6 +4,13 @@ Fast, modern, offline full-text document search powered by a **native Rust accel
 
 Point it at your folders and search in milliseconds. Docsift indexes `.pdf`, `.docx`, `.pptx`, `.xlsx`, `.odt`, `.epub`, `.md`, `.txt`, code files (`.py`, `.js`, `.ts`, `.html`, `.css`, `.sql`, etc.), and structured data (`.json`, `.yaml`, `.toml`, `.csv`, `.tsv`). Nothing leaves your machine — 100% offline, zero cloud, zero telemetry.
 
+## What's New in v0.8.2 — Native Rust SQL Server `.mdf` Database Engine
+
+- **Zero-Dependency Native Rust Microsoft SQL Server (`.mdf`) Engine (`mdf.rs`)**:
+  - Open **10+ GB SQL Server `.mdf` files** (tested directly on 7.08 GB & 10.07 GB `.mdf` DBs = **475 tables opened in 31.0 ms**, cached `.mdfcat` reopen in **10.92 ms**) without needing SQL Server installed and with zero extra GB copied to disk
+  - Parses Boot page, `sysallocunits`, `sysrowsets`, `sysschobjs`, `syscolpars`, `sysrscols`, IAM extent bitmaps, and FixedVar data pages natively: decoding `nvarchar` UTF-16LE, `varchar` Windows-1256/UTF-8, `int`/`bigint`/`decimal`/`money`/`bit`/`date`/`datetime`/`uniqueidentifier`, and parallel 8 KB page-level SWAR search (**475 tables searched simultaneously in 16.5 ms**)
+  - Added a live **Filter tables / files…** box above the database list and `.mdf` support inside `Choose Files` & recursive folder import (skipping `.ldf` transaction logs cleanly)
+
 ## What's New in v0.8.1 — Auto-Decoding Engine & Recursive Subfolder Databases
 
 - **Automatic Decoding of Encoded / Obfuscated Databases (`bigdata.rs` + `bigdata.py`)**:

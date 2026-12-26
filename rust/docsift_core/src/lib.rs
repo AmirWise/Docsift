@@ -1,6 +1,7 @@
 mod bigdata;
 mod bloom;
 mod docsearch;
+mod mdf;
 mod parsers;
 mod query;
 mod scanner;
@@ -1001,6 +1002,36 @@ pub unsafe extern "C" fn docsift_batch_count_and_snippet(ptr: *const u8, len: us
         write_i64(&mut out, did);
         write_u32(&mut out, cnt as u32);
         write_str(&mut out, &snip);
+    }
+    RustBuf::from_vec(out)
+}
+
+/// Enumerate all non-empty tables inside a Microsoft SQL Server `.mdf` database file.
+/// Input packed: str mdf_path, str cache_dir
+/// Output packed: u8 ok, if ok: [u32 n_tables, [str virtual_path, str table_name, u64 file_size, u64 total_rows, u8 delim, u8 is_jsonl, u8 fully_indexed, u8 has_bloom, u8 encoding_code, u32 n_headers, [str]]] else [str err]
+#[no_mangle]
+pub unsafe extern "C" fn docsift_mdf_list_tables(ptr: *const u8, len: usize) -> RustBuf {
+    let buf = if ptr.is_null() || len == 0 { &[] } else { slice::from_raw_parts(ptr, len) };
+    let mut off = 0usize;
+    let mdf_path = read_packed_str(buf, &mut off).unwrap_or("");
+    let cache_dir = read_packed_str(buf, &mut off).unwrap_or("");
+
+    let mut out = Vec::with_capacity(16384);
+    match mdf::open_mdf_catalog(mdf_path, cache_dir) {
+        Ok(tables) => {
+            out.push(1);
+            write_u32(&mut out, tables.len() as u32);
+            for t in tables {
+                let idx = mdf::mdf_table_to_big_index(&t);
+                write_str(&mut out, &t.virtual_path);
+                write_str(&mut out, &t.table_name);
+                write_big_meta(&mut out, &idx);
+            }
+        }
+        Err(err) => {
+            out.push(0);
+            write_str(&mut out, &err);
+        }
     }
     RustBuf::from_vec(out)
 }

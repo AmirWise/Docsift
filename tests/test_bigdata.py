@@ -380,3 +380,37 @@ def test_v081_recursive_folders_containers_and_auto_decode(tmp_path: Path, monke
     txt = out_dec.read_text(encoding="utf-8-sig")
     assert "علی,تهران" in txt
     assert "سارا,شیراز,اصفهان" in txt
+
+
+def test_v082_mdf_discovery_and_ui_filter(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setenv("DOCSIFT_HOME", str(tmp_path / "home"))
+    from PySide6.QtWidgets import QApplication
+    from docsift.bigdata import BIGDATA_EXTENSIONS, collect_bigdata_files
+    from docsift.settings import Settings
+    from docsift.ui.widgets.bigdata_view import BigDataView
+
+    assert ".mdf" in BIGDATA_EXTENSIONS
+    sub = tmp_path / "sql_dump"
+    sub.mkdir()
+    (sub / "KDB.mdf").write_bytes(b"\x00" * 64)
+    (sub / "KDB.ldf").write_bytes(b"\x00" * 64)
+    found = [disp for _, disp in collect_bigdata_files([tmp_path])]
+    assert found == ["sql_dump/KDB.mdf"]
+
+    _app = QApplication.instance() or QApplication([])
+    _ = Settings()
+    view = BigDataView()
+    p1 = tmp_path / "alpha.csv"
+    p2 = tmp_path / "customer_list.csv"
+    p1.write_text("ID,V\n1,a\n", encoding="utf-8")
+    p2.write_text("ID,V\n2,b\n", encoding="utf-8")
+    view.add_paths([str(p1), str(p2)])
+    if view._open_worker is not None:
+        view._open_worker.wait(5000)
+    _app.processEvents()
+    view.files_filter.setText("customer")
+    assert view.files_list.item(0).isHidden() is True
+    assert view.files_list.item(1).isHidden() is False
+    view.shutdown()
+    view.close()

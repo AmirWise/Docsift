@@ -17,7 +17,7 @@ from . import paths
 from ._native import CORE
 
 BIGDATA_TEXT_EXTENSIONS = frozenset({".csv", ".tsv", ".jsonl", ".ndjson", ".log", ".txt", ".sql"})
-BIGDATA_CONTAINER_EXTENSIONS = frozenset({".xlsx", ".db", ".sqlite", ".sqlite3", ".gz"})
+BIGDATA_CONTAINER_EXTENSIONS = frozenset({".xlsx", ".db", ".sqlite", ".sqlite3", ".gz", ".mdf"})
 BIGDATA_EXTENSIONS = BIGDATA_TEXT_EXTENSIONS | BIGDATA_CONTAINER_EXTENSIONS
 
 ENCODING_LABELS = {
@@ -27,6 +27,7 @@ ENCODING_LABELS = {
     3: "UTF-16BE → Decoded",
     4: "Auto-Decoded",
     5: "Blob → Decoded",
+    6: "SQL MDF → Decoded",
 }
 
 _SKIP_DIR_NAMES = frozenset({".git", "__pycache__", "bigdata_cache", "$recycle.bin", "system volume information"})
@@ -345,6 +346,7 @@ def prepare_and_open_batch(
 
     rust_paths: list[str] = []
     meta_hints: list[tuple[str, str, str]] = []  # (orig_path, display_name, container_label)
+    mdf_metas: list[BigFileMeta] = []
     errors: list[tuple[str, str]] = []
 
     for orig_p, disp_name in candidates:
@@ -352,7 +354,17 @@ def prepare_and_open_batch(
             continue
         ext = Path(orig_p).suffix.lower()
         try:
-            if ext == ".xlsx":
+            if ext == ".mdf":
+                tbls = CORE.mdf_list_tables(orig_p, bigdata_cache_dir())
+                for ti in tbls:
+                    vp = ti["path"]
+                    if vp in already:
+                        continue
+                    tname = ti.get("table_name", "")
+                    mdf_metas.append(_meta_from_info(
+                        vp, ti, display_name=f"{disp_name} :: {tname}", orig_path=vp, container_label=""
+                    ))
+            elif ext == ".xlsx":
                 mat_p, lbl = _materialize_xlsx(orig_p)
                 rust_paths.append(mat_p)
                 meta_hints.append((orig_p, disp_name, lbl))
@@ -370,11 +382,11 @@ def prepare_and_open_batch(
         except Exception as exc:
             errors.append((orig_p, str(exc)))
 
+    metas: list[BigFileMeta] = list(mdf_metas)
     if not rust_paths:
-        return [], errors
+        return metas, errors
 
     rows = CORE.big_open_batch(rust_paths, bigdata_cache_dir())
-    metas: list[BigFileMeta] = []
     for idx, (p, info, err) in enumerate(rows):
         orig_p, disp_name, c_label = meta_hints[idx] if idx < len(meta_hints) else (p, Path(p).name, "")
         if info is not None:

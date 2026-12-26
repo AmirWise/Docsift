@@ -124,6 +124,7 @@ class _NativeCore:
             self._lib.docsift_big_search,
             self._lib.docsift_big_save_edits,
             self._lib.docsift_big_export_decoded,
+            self._lib.docsift_mdf_list_tables,
             self._lib.docsift_batch_regex_search,
             self._lib.docsift_batch_count_and_snippet,
         ):
@@ -559,6 +560,27 @@ class _NativeCore:
             raise RuntimeError(err)
         (rows,) = struct.unpack_from("<Q", mv, 1)
         return rows
+
+    def mdf_list_tables(self, mdf_path: str, cache_dir: str) -> list[dict]:
+        buf = bytearray()
+        self._pack_str(buf, mdf_path)
+        self._pack_str(buf, cache_dir)
+        raw = bytes(buf)
+        out = self._take_bytes(self._lib.docsift_mdf_list_tables(raw, len(raw)))
+        mv = memoryview(out)
+        if mv[0] != 1:
+            err, _ = self._unpack_str(mv, 1)
+            raise RuntimeError(err)
+        (n_tbls,) = struct.unpack_from("<I", mv, 1)
+        off = 5
+        tables: list[dict] = []
+        for _ in range(n_tbls):
+            vpath, off = self._unpack_str(mv, off)
+            tname, off = self._unpack_str(mv, off)
+            meta, off = self._unpack_big_meta(vpath, mv, off)
+            meta["table_name"] = tname
+            tables.append(meta)
+        return tables
 
     def big_open_batch(
         self, paths: list[str], cache_dir: str

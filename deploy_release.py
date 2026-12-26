@@ -20,9 +20,9 @@ if not token:
     sys.exit(1)
 
 repo = "AmirWise/Docsift"
-tag = "v0.8.1"
+tag = "v0.8.2"
 
-body = r"""# Docsift v0.8.1 — Auto-Decoding Engine & Recursive Subfolder Databases
+body = r"""# Docsift v0.8.2 — Native Rust SQL Server (`.mdf`) Engine
 
 [English](#english) | [فارسی](#fa)
 
@@ -31,47 +31,41 @@ body = r"""# Docsift v0.8.1 — Auto-Decoding Engine & Recursive Subfolder Datab
 <a name="english"></a>
 ## 🚀 English
 
-**Docsift v0.8.1** adds **automatic multi-layer database decoding** inside the native **Rust core** (`docsift_core` v0.8.1) and **full recursive subfolder discovery** (plus built-in `.xlsx`, `.sqlite`/`.db`, and `.gz` DB container loading):
+**Docsift v0.8.2** introduces a **100% native, zero-dependency Rust Microsoft SQL Server (`.mdf`) page & record engine** (`mdf.rs`) alongside v0.8.1's recursive folder walker and automatic multi-encoding decoder:
 
-### ⚡ What's New in v0.8.1
+### ⚡ What's New in v0.8.2
 
-- **Automatic Decoding of Encoded / Corrupted Databases**:
-  - **Mojibake Auto-Repair**: Fixes double-encoded UTF-8 (`ØªÙ‡Ø±Ø§Ù†` Latin1/Win-1252 and Iranian Win-1256 `طھظ‡ط±ط§ظ†`) transparently across table browsing, Block-Bloom indexing, search, and export
-  - **UTF-16LE / UTF-16BE Auto-Transcoding**: Streaming Rust converter creates fast UTF-8 mirrors cached by size & mtime
-  - **Escapes, Hex & Base64**: Automatically decodes `\uXXXX` escapes, UTF-8 `%D8%...` URL strings, HTML entities (`&#1578;`), `0x...` hex blobs, and UTF-8/Win-1256 Base64 payloads with zero false positives on normal IDs/passwords/hashes, plus right-click **Save Decoded UTF-8 Copy…**
-  - Fixed trailing incomplete UTF-8 byte boundary splits in `detect_format`
-- **Recursive Nested Folder Support + Excel / SQLite / GZip DBs**:
-  - Selecting a root folder recursively collects **all nested subfolders** off the UI thread (`collect_bigdata_files`), displaying `subfolder/file` hierarchy labels cleanly
-  - Zero-dependency extractors for **`.xlsx`**, **`.db` / `.sqlite` / `.sqlite3`**, and **`.gz`** compressed DBs alongside CSV/TSV/JSONL/Log/SQL
+- **Open 10+ GB SQL Server `.mdf` Databases Natively (No SQL Server Needed!)**:
+  - Reads Boot page, `sysallocunits`, `sysrowsets`, `sysschobjs`, `syscolpars`, `sysrscols`, IAM extent bitmaps, and 8 KB FixedVar data pages natively in Rust with zero temporary disk duplication
+  - Tested on real 7.08 GB & 10.07 GB `.mdf` files: **475 tables opened in 31.0 ms** (`.mdfcat` cached reopen in **10.92 ms**) and **parallel SWAR search across all 475 tables in 16.5 ms**
+  - Decodes `nvarchar`/`nchar` UTF-16LE, `varchar`/`char` Windows-1256/UTF-8, `int`/`bigint`/`decimal`/`money`/`bit`/`date`/`datetime`/`uniqueidentifier`, and exports any table cleanly to UTF-8 CSV
+  - Added a live **Filter tables / files…** box in the Big Data sidebar and `.mdf` discovery inside folder imports
 
 ### 📦 Downloads for Windows (64-bit)
 
 | File | Type | Description |
 |---|---|---|
-| **`Docsift-0.8.1-Setup.exe`** | **Installer (Recommended)** | Standard Windows wizard installer with Desktop shortcut and uninstaller |
-| **`Docsift-0.8.1-portable.zip`** | **Portable** | Standalone zero-install archive. Extract and run `Docsift.exe` |
+| **`Docsift-0.8.2-Setup.exe`** | **Installer (Recommended)** | Standard Windows wizard installer with Desktop shortcut and uninstaller |
+| **`Docsift-0.8.2-portable.zip`** | **Portable** | Standalone zero-install archive. Extract and run `Docsift.exe` |
 
 ---
 
 <a name="fa"></a>
 ## 🇮🇷 فارسی
 
-نسخه **Docsift v0.8.1** دو قابلیت مهم را به هسته بومی Rust و بخش دیتابیس‌های حجیم اضافه کرده است: **دیکد خودکار دیتابیس‌های اینکدشده و ناخوانا** و **بارگذاری کامل فولدرهای تودرتو (زیرپوشه‌ها)**.
+نسخه **Docsift v0.8.2** موتور تمام‌بومی و بدون وابستگی **Microsoft SQL Server (`.mdf`)** را در هسته **Rust** (`mdf.rs`) اضافه کرده است تا فایل‌های باینری سنگین `.mdf` مستقیماً بدون نیاز به نصب SQL Server باز، دیکد و جستجو شوند.
 
-### ✨ ویژگی‌های جدید نسخه 0.8.1
+### ✨ ویژگی‌های جدید نسخه 0.8.2
 
-- **دیکد خودکار دیتابیس‌های اینکدشده و به‌هم‌ریخته**:
-  - تعمیر خودکار **Mojibake** (`ØªÙ‡Ø±Ø§Ù†` و `طھظ‡ط±ط§ظ†`) در جدول، ایندکس Bloom و جستجو
-  - تشخیص و تبدیل خودکار فایل‌های **UTF-16LE / UTF-16BE** و **Windows-1256**
-  - دیکد خودکار **Base64**، **Hex (`0x...`)**، **`\uXXXX`**، **URL (`%D8%...`)** و **HTML Entities** بدون تداخل با رمزها یا کدهای عادی + امکان ذخیره خروجی تمیز **UTF-8** با کلیک راست
-- **پشتیبانی کامل از فولدرهای تودرتو + اکسل، SQLite و GZip**:
-  - با باز کردن پوشه اصلی، تمام دیتابیس‌های داخل **تمام زیرفولدرها** به‌صورت خودکار و با نمایش مسیر زیرفولدر بارگذاری می‌شوند
-  - پشتیبانی داخلی از فایل‌های **`.xlsx`**، **`.db` / `.sqlite`** و **`.gz`** در کنار CSV/TSV/JSONL/Log/SQL
+- **پشتیبانی بومی از دیتابیس‌های SQL Server `.mdf` در Rust**:
+  - شناسایی خودکار فایل‌های `.mdf` در انتخاب فایل و پوشه، خواندن صفحات ۸ کیلوبایتی، جدول‌های سیستمی و IAM بدون کپی فایل موقت حجیم روی دیسک
+  - تست‌شده روی فایل‌های ۷.۰۸ و ۱۰.۰۷ گیگابایتی: **باز کردن ۴۷۵ جدول در ۳۱ میلی‌ثانیه** (بارگذاری مجدد کش در **۱۰.۹ میلی‌ثانیه**) و جستجوی همزمان در **۱۶.۵ میلی‌ثانیه**
+  - دیکد کامل ستون‌های فارسی `nvarchar` (UTF-16)، `varchar` (Win-1256)، اعداد، تاریخ‌ها و خروجی UTF-8 + کادر فیلتر سریع جدول‌ها و فایل‌ها
 
 ### 📦 فایل‌های دانلودی ویندوز (۶۴ بیتی)
 
-- **`Docsift-0.8.1-Setup.exe` (پیشنهادی):** فایل نصب‌کننده استاندارد ویندوز.
-- **`Docsift-0.8.1-portable.zip`:** نسخه پرتابل و بدون نیاز به نصب.
+- **`Docsift-0.8.2-Setup.exe` (پیشنهادی):** فایل نصب‌کننده استاندارد ویندوز.
+- **`Docsift-0.8.2-portable.zip`:** نسخه پرتابل و بدون نیاز به نصب.
 """
 
 
@@ -80,7 +74,7 @@ def create_or_update_release():
     payload = {
         "tag_name": tag,
         "target_commitish": "main",
-        "name": "Docsift v0.8.1 — Auto-Decoding Engine & Recursive Subfolder Databases",
+        "name": "Docsift v0.8.2 — Native Rust SQL Server (.mdf) Engine",
         "body": body,
         "draft": False,
         "prerelease": False,
@@ -195,13 +189,13 @@ if __name__ == "__main__":
     rel_id, _upload_base, assets = create_or_update_release()
     upload_asset(
         rel_id,
-        "dist_installer/Docsift-0.8.1-Setup.exe",
+        "dist_installer/Docsift-0.8.2-Setup.exe",
         "application/vnd.microsoft.portable-executable",
         assets,
     )
     upload_asset(
         rel_id,
-        "dist_installer/Docsift-0.8.1-portable.zip",
+        "dist_installer/Docsift-0.8.2-portable.zip",
         "application/zip",
         assets,
     )

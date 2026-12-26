@@ -688,15 +688,51 @@ impl LiveSearchState {
 
 static INDEX_STORE: OnceLock<Mutex<HashMap<String, Arc<BigFileIndex>>>> = OnceLock::new();
 static LIVE_SEARCH: OnceLock<Mutex<LiveSearchState>> = OnceLock::new();
-static CANCEL_SEARCH: AtomicBool = AtomicBool::new(false);
-static CANCEL_INDEX: AtomicBool = AtomicBool::new(false);
+pub(crate) static CANCEL_SEARCH: AtomicBool = AtomicBool::new(false);
+pub(crate) static CANCEL_INDEX: AtomicBool = AtomicBool::new(false);
 static SEARCH_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SEARCH_GEN: AtomicU64 = AtomicU64::new(0);
-static SEARCH_BYTES_DONE: AtomicU64 = AtomicU64::new(0);
-static SEARCH_BYTES_TOTAL: AtomicU64 = AtomicU64::new(0);
-static IDX_BYTES_DONE: AtomicU64 = AtomicU64::new(0);
-static IDX_BYTES_TOTAL: AtomicU64 = AtomicU64::new(0);
-static IDX_ROWS_DONE: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SEARCH_BYTES_DONE: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SEARCH_BYTES_TOTAL: AtomicU64 = AtomicU64::new(0);
+pub(crate) static IDX_BYTES_DONE: AtomicU64 = AtomicU64::new(0);
+pub(crate) static IDX_BYTES_TOTAL: AtomicU64 = AtomicU64::new(0);
+pub(crate) static IDX_ROWS_DONE: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn publish_live_search_chunk(f_idx: usize, chunk_hits: &[BigSearchHit]) {
+    if chunk_hits.is_empty() {
+        return;
+    }
+    let add_cnt = chunk_hits.len() as u64;
+    let mut live = live_state().lock().unwrap();
+    if f_idx < live.per_file_hits.len() {
+        live.per_file_hits[f_idx] += add_cnt;
+    }
+    live.hits.extend(chunk_hits.iter().cloned());
+}
+
+#[inline]
+pub(crate) fn decode_bytes_smart_pub(raw: &[u8], prefer_win1256: bool) -> String {
+    decode_bytes_smart(raw, prefer_win1256)
+}
+
+#[inline]
+pub(crate) fn find_subslice_exact_pub(haystack: &[u8], needle: &[u8]) -> bool {
+    find_subslice_exact(haystack, needle)
+}
+
+#[inline]
+pub(crate) fn regex_matches_text_pub(pattern: &str, text: &str, case_sensitive: bool) -> bool {
+    regex_matches_text(pattern, text, case_sensitive)
+}
+
+pub(crate) fn parse_big_query_pub(
+    query: &str,
+    headers: &[String],
+    col_filter: &str,
+    regex_mode: bool,
+) -> Vec<Vec<SearchAtom>> {
+    parse_big_query(query, headers, col_filter, regex_mode)
+}
 
 fn store() -> &'static Mutex<HashMap<String, Arc<BigFileIndex>>> {
     INDEX_STORE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -1364,6 +1400,9 @@ fn lookup_cp_by_offset(idx: &BigFileIndex, target_offset: u64) -> (u64, u64) {
 
 /// Quickly open a massive file (auto-transcoding UTF-16 or loading `.didx` cache) so the UI renders in <5ms.
 pub fn open_big_file(path_str: &str, cache_dir: &str) -> Result<Arc<BigFileIndex>, String> {
+    if crate::mdf::is_mdf_virtual(path_str) {
+        return crate::mdf::open_mdf_virtual(path_str, cache_dir);
+    }
     let source_path_obj = Path::new(path_str);
     let source_meta = fs::metadata(source_path_obj).map_err(|e| format!("open failed: {e}"))?;
     let source_size = source_meta.len();
@@ -2223,6 +2262,9 @@ fn build_index_with_progress_base(
     global_total_bytes: Option<u64>,
 ) -> Result<Arc<BigFileIndex>, String> {
     CANCEL_INDEX.store(false, Ordering::SeqCst);
+    if crate::mdf::is_mdf_virtual(path_str) {
+        return crate::mdf::index_mdf_virtual(path_str, cache_dir);
+    }
     let base = open_big_file(path_str, cache_dir)?;
     if base.fully_indexed && (!build_bloom || base.has_bloom || cache_dir.is_empty()) {
         return Ok(base);
@@ -2522,6 +2564,9 @@ fn build_index_with_progress_base(
 
 /// Read `count` rows starting at `start_row` in O(1) seek + tiny local scan.
 pub fn read_big_rows(path_str: &str, start_row: u64, count: usize) -> Result<Vec<(u64, Vec<String>)>, String> {
+    if crate::mdf::is_mdf_virtual(path_str) {
+        return crate::mdf::read_mdf_rows(path_str, start_row, count);
+    }
     let idx = {
         let guard = store().lock().unwrap();
         guard.get(path_str).cloned()
@@ -2854,6 +2899,9 @@ pub fn apply_big_edits(
 
 /// Export an entire encoded/legacy Big-Data file into a clean, readable UTF-8 (with BOM) CSV/TSV/JSONL file.
 pub fn export_decoded_utf8(path_str: &str, cache_dir: &str, out_path: &str) -> Result<u64, String> {
+    if crate::mdf::is_mdf_virtual(path_str) {
+        return crate::mdf::export_mdf_decoded_utf8(path_str, cache_dir, out_path);
+    }
     let idx = open_big_file(path_str, cache_dir)?;
     let mut src = File::open(&idx.path).map_err(|e| format!("open failed: {e}"))?;
     let mut dst = File::create(out_path).map_err(|e| format!("create output failed: {e}"))?;
@@ -2982,7 +3030,7 @@ fn format_row_cells(line_bytes: &[u8], idx: &BigFileIndex) -> Vec<String> {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-enum SearchAtom {
+pub(crate) enum SearchAtom {
     Term {
         raw: String,
         norm: String,
@@ -4451,8 +4499,20 @@ pub fn search_big_files(
         live.hits.clear();
     }
 
-    let opened = open_big_files_batch(paths, cache_dir);
-    let mut indexes = Vec::with_capacity(paths.len());
+    let mut mdf_items: Vec<(usize, String)> = Vec::new();
+    let mut regular_paths: Vec<String> = Vec::new();
+    let mut regular_orig_indices: Vec<usize> = Vec::new();
+    for (i, p) in paths.iter().enumerate() {
+        if crate::mdf::is_mdf_virtual(p) {
+            mdf_items.push((i, p.clone()));
+        } else {
+            regular_orig_indices.push(i);
+            regular_paths.push(p.clone());
+        }
+    }
+
+    let opened = open_big_files_batch(&regular_paths, cache_dir);
+    let mut indexes = Vec::with_capacity(regular_paths.len());
     for (_, res) in opened {
         indexes.push(res?);
     }
@@ -4462,7 +4522,7 @@ pub fn search_big_files(
         .map(|idx| parse_big_query(query, &idx.headers, col_filter, regex_mode))
         .collect();
 
-    if branches_per_file.iter().all(|b| b.is_empty()) {
+    if branches_per_file.iter().all(|b| b.is_empty()) && mdf_items.is_empty() {
         return Ok((Vec::new(), 0));
     }
 
@@ -4605,12 +4665,36 @@ pub fn search_big_files(
     }
 
     let mut hits = all_hits.into_inner().unwrap();
+    for h in &mut hits {
+        if let Some(&orig_i) = regular_orig_indices.get(h.file_idx) {
+            h.file_idx = orig_i;
+        }
+    }
+    let mut total_scanned = bytes_scanned.load(Ordering::Relaxed);
+
+    if !mdf_items.is_empty() && !CANCEL_SEARCH.load(Ordering::Relaxed) && global_hits.load(Ordering::Relaxed) < effective_limit {
+        let (mut mdf_hits, mdf_scanned) = crate::mdf::search_mdf_tables(
+            &mdf_items,
+            cache_dir,
+            query,
+            col_filter,
+            case_sensitive,
+            whole_word,
+            regex_mode,
+            effective_limit,
+            total_bytes_to_scan,
+            &global_hits,
+        )?;
+        hits.append(&mut mdf_hits);
+        total_scanned += mdf_scanned;
+    }
+
     hits.sort_by(|a, b| a.file_idx.cmp(&b.file_idx).then(a.byte_offset.cmp(&b.byte_offset)));
     if effective_limit < usize::MAX {
         hits.truncate(effective_limit);
     }
 
-    Ok((hits, bytes_scanned.load(Ordering::Relaxed)))
+    Ok((hits, total_scanned))
 }
 
 #[cfg(test)]

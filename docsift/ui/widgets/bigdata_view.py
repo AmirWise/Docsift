@@ -697,6 +697,11 @@ class BigDataView(QWidget):
         files_hdr.addWidget(self.sel_none_btn)
         files_hdr.addWidget(self.clear_files_btn)
 
+        self.files_filter = QLineEdit(left_card)
+        self.files_filter.setPlaceholderText(tr("bd_filter_tables"))
+        self.files_filter.setClearButtonEnabled(True)
+        self.files_filter.textChanged.connect(self._filter_files_list)
+
         self.files_list = QListWidget(left_card)
         self.files_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.files_list.customContextMenuRequested.connect(self._show_files_context_menu)
@@ -714,6 +719,7 @@ class BigDataView(QWidget):
 
         llay.addLayout(open_row)
         llay.addLayout(files_hdr)
+        llay.addWidget(self.files_filter)
         llay.addWidget(self.files_list, 3)
         llay.addWidget(self.build_bloom_btn)
         llay.addWidget(self.cols_lbl)
@@ -962,6 +968,7 @@ class BigDataView(QWidget):
         self.empty_files_btn.setText(tr("bd_open_files"))
         self.empty_folder_btn.setText(tr("bd_open_folder"))
         self.files_lbl.setText(tr("bd_files_heading"))
+        self.files_filter.setPlaceholderText(tr("bd_filter_tables"))
         self.cols_lbl.setText(tr("bd_columns_heading"))
         self.sel_all_btn.setText(tr("bd_select_all"))
         self.sel_none_btn.setText(tr("bd_select_none"))
@@ -979,7 +986,7 @@ class BigDataView(QWidget):
     def choose_files(self) -> None:
         files, _ = QFileDialog.getOpenFileNames(
             self, tr("bd_choose_files"), "",
-            "Databases, Excel, SQLite & Logs (*.csv *.tsv *.jsonl *.ndjson *.log *.sql *.txt *.xlsx *.db *.sqlite *.sqlite3 *.gz);;All Files (*)",
+            "Databases, SQL MDF, Excel, SQLite & Logs (*.csv *.tsv *.mdf *.xlsx *.db *.sqlite *.sqlite3 *.gz *.jsonl *.ndjson *.log *.sql *.txt);;All Files (*)",
         )
         if files:
             self.add_paths(files)
@@ -1011,17 +1018,21 @@ class BigDataView(QWidget):
             msg = "\n".join(f"{Path(p).name}: {err}" for p, err in errors[:5])
             QMessageBox.warning(self, tr("error_prefix"), msg)
         added = False
-        for meta in metas:
-            if meta.path in self._files:
-                continue
-            self._files[meta.path] = meta
-            item = QListWidgetItem(self._format_file_label(meta))
-            item.setData(Qt.ItemDataRole.UserRole, meta.path)
-            item.setToolTip(meta.orig_path or meta.path)
-            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            item.setCheckState(Qt.CheckState.Checked)
-            self.files_list.addItem(item)
-            added = True
+        self.files_list.setUpdatesEnabled(False)
+        try:
+            for meta in metas:
+                if meta.path in self._files:
+                    continue
+                self._files[meta.path] = meta
+                item = QListWidgetItem(self._format_file_label(meta))
+                item.setData(Qt.ItemDataRole.UserRole, meta.path)
+                item.setToolTip(meta.orig_path or meta.path)
+                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                item.setCheckState(Qt.CheckState.Checked)
+                self.files_list.addItem(item)
+                added = True
+        finally:
+            self.files_list.setUpdatesEnabled(True)
 
         if added:
             self.paths_changed.emit(list(self._files.keys()))
@@ -1052,6 +1063,12 @@ class BigDataView(QWidget):
         self.table_stack.setCurrentIndex(0)
         self.status_lbl.setText("")
         self.paths_changed.emit([])
+
+    def _filter_files_list(self, text: str) -> None:
+        q = text.strip().lower()
+        for i in range(self.files_list.count()):
+            it = self.files_list.item(i)
+            it.setHidden(bool(q) and q not in it.text().lower())
 
     def _refresh_file_labels(self) -> None:
         for i in range(self.files_list.count()):
@@ -1137,7 +1154,7 @@ class BigDataView(QWidget):
         self._switch_to_browse()
         self._update_browse_status(meta)
 
-        if (not meta.fully_indexed or not meta.has_bloom) and (
+        if (not meta.fully_indexed or not meta.has_bloom) and meta.encoding_code != 6 and (
             self._index_worker is None or not self._index_worker.isRunning()
         ):
             self._start_bg_index(path, build_bloom=True)
